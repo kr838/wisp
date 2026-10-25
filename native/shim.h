@@ -116,6 +116,17 @@ void sh_destroy(void* h);
  * @return 1 on success, 0 on failure.
  */
 int32_t sh_start(void* h, SSelectionCb onSelection, SMouseCb onMouse, SKeyCb onKey, void* user);
+
+/**
+ * Stop on a helper thread and return immediately.
+ *
+ * Teardown joins the hook, dispatch and retrieval threads. The retrieval thread may be
+ * inside a COM call to a third-party application, so on a UI thread that join can freeze the
+ * host. This variant never blocks the caller; use `sh_is_running` to observe completion.
+ */
+void sh_stop_async(void* h);
+
+/** Blocking stop. Safe on a worker thread, but not on a UI thread (see `sh_stop_async`). */
 void sh_stop(void* h);
 int32_t sh_is_running(void* h);
 

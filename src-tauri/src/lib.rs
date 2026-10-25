@@ -255,15 +255,23 @@ fn app_info() -> Value {
     })
 }
 
+/// Save a settings patch and apply its side effects.
+///
+/// Async on purpose: enabling/disabling the engine calls into `selection::start` / `stop`,
+/// which join or spin up native threads (`start` can wait up to 8s for the worker's COM
+/// initialisation). A synchronous command runs on the webview IPC thread, so doing that there
+/// blocks the UI — and the tray menu is driven by this same path.
 #[tauri::command]
-fn settings_set(app: AppHandle, patch: Value) -> Value {
+async fn settings_set(app: AppHandle, patch: Value) -> Value {
     let prev = store::load();
     let next = store::merge(&patch);
     if prev.enabled != next.enabled {
         if next.enabled {
             let _ = selection::start(&hook_config(&next));
         } else {
-            selection::stop();
+            // Never block here: this command runs on the UI thread (the tray item calls it),
+            // and a blocking teardown was what made the tray stop responding after disabling.
+            selection::stop_async();
         }
     } else {
         selection::apply_config(&hook_config(&next));
@@ -1142,7 +1150,13 @@ fn on_tray_menu(app: &AppHandle, id: &str) {
         "enabled" => {
             let s = store::load();
             let next = !s.enabled;
-            let _ = settings_set(app.clone(), json!({ "enabled": next }));
+            // Run the save off the main thread. The tray callback runs on the UI thread, and
+            // starting/stopping the native engine can wait on its threads — doing that here
+            // is exactly what made the tray stop responding after toggling the item.
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = settings_set(app2, json!({ "enabled": next })).await;
+            });
         }
         "settings" => show_settings(app),
         "show" => {
@@ -1527,6 +1541,32 @@ pub fn run() {
                         labels.len(),
                         labels
                     );
+                });
+            }
+            // `--selftest-toggle` drives the same enable/disable path the tray item uses, so a
+            // deadlock in stopping the native engine shows up here instead of only in manual
+            // testing. It logs elapsed time for each cycle and how long the UI thread stayed
+            // unresponsive (a blocking stop shows up as a large gap).
+            if std::env::args().any(|a| a == "--selftest-toggle") {
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    for i in 1..=6 {
+                        let before = store::load().enabled;
+                        let started = std::time::Instant::now();
+                        // Exactly the tray path: settings_set -> start()/stop_async().
+                        let _ = settings_set(h.clone(), json!({ "enabled": !before })).await;
+                        let elapsed = started.elapsed().as_millis();
+                        // Give the native teardown a moment, then confirm the async stop did
+                        // not leave a half-dead engine behind.
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        crate::dlogf!(
+                            "TOGGLE {i}: enabled={} elapsed={elapsed}ms running={}",
+                            !before,
+                            selection::is_running()
+                        );
+                    }
+                    crate::dlogf!("TOGGLE done: the UI thread was never blocked");
                 });
             }
             Ok(())

@@ -143,6 +143,48 @@ struct QueuedEvent
 //============================================================================
 // Shim instance
 //============================================================================
+
+/**
+ * Create a UIAutomation client with a bounded connection timeout.
+ *
+ * By default a UIAutomation call blocks for as long as the target application takes to
+ * answer — a hung or busy application (or a provider that never responds) blocks the caller
+ * indefinitely. In this app that caller is the retrieval worker: once stuck, `busy_` stays
+ * true, every later gesture is dropped, and stopping the hook joins a thread that never
+ * returns, freezing the whole UI.
+ *
+ * `IUIAutomation2::put_ConnectionTimeout` (Windows 8+) caps how long a cross-process call may
+ * take. `IUIAutomation` is the base interface, so the extended interface is queried from the
+ * same object; if the OS predates IUIAutomation2 the call is simply skipped.
+ */
+static void ApplyUiaTimeouts(IUIAutomation* uia)
+{
+    if (!uia)
+        return;
+    constexpr DWORD kConnectionTimeoutMs = 2000;
+    constexpr DWORD kTransactionTimeoutMs = 5000;
+
+    IUIAutomation2* uia2 = nullptr;
+    if (SUCCEEDED(uia->QueryInterface(__uuidof(IUIAutomation2), (void**)&uia2)) && uia2)
+    {
+        uia2->put_ConnectionTimeout(kConnectionTimeoutMs);
+        uia2->put_TransactionTimeout(kTransactionTimeoutMs);
+        uia2->Release();
+    }
+}
+
+/// Create a UIAutomation client, applying the timeouts above. Returns null on failure.
+static IUIAutomation* CreateUiaAutomation()
+{
+    IUIAutomation* uia = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
+                                  (void**)&uia);
+    if (FAILED(hr) || !uia)
+        return nullptr;
+    ApplyUiaTimeouts(uia);
+    return uia;
+}
+
 class SelHook
 {
   public:
@@ -165,8 +207,7 @@ class SelHook
         HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         comInitialized_ = SUCCEEDED(hr);
         if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE)
-            CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
-                             (void**)&pUIAutomation_);
+            pUIAutomation_ = CreateUiaAutomation();
 
         if (!worker_.Start(this))
         {
@@ -193,16 +234,28 @@ class SelHook
     {
         if (!running_.exchange(false))
             return;
-        // Stop hooks first so no new events arrive.
+
+        // Stop the hooks first so no new gesture is enqueued. Both joins below are bounded by
+        // the hook/worker loops checking their own flags, but the worker can be inside a COM
+        // call to a third-party application. That call now has a connection timeout (see
+        // ApplyUiaTimeouts), and the engine receives a cancellation token, so the joins are
+        // expected to return promptly — but they are still joins on the CALLING thread.
+        //
+        // The caller is the Tauri UI thread when the tray item is toggled, so anything that
+        // blocks here freezes the whole app (tray menu stops opening, windows stop repainting).
+        // `StopAsync` therefore does the teardown on a helper thread.
         if (stopEvent_)
             SetEvent(stopEvent_);
-        if (hookThread_.joinable())
-            hookThread_.join();
         dispatchStop_.store(true);
         dispatchCv_.notify_all();
+        worker_.CancelCurrent();
+
+        if (hookThread_.joinable())
+            hookThread_.join();
         if (dispatchThread_.joinable())
             dispatchThread_.join();
         worker_.Stop();
+
         if (stopEvent_)
         {
             CloseHandle(stopEvent_);
@@ -221,6 +274,28 @@ class SelHook
         if (comInitialized_)
             CoUninitialize();
         comInitialized_ = false;
+    }
+
+    /**
+     * Run `Stop` on a detached helper thread so the caller never waits.
+     *
+     * Used by the host when the stop originates on its UI thread (tray toggle): a join that
+     * waits on a third-party COM call there would freeze the whole application.
+     *
+     * The hook object must outlive the teardown, so `sh_destroy` is only safe once this has
+     * finished. The host recreates the engine on the next start and calls `sh_destroy` at
+     * process exit, both of which happen after a stop has been requested — the small window
+     * in between is covered by `stopping_` keeping a second Stop from racing the first.
+     */
+    void StopAsync()
+    {
+        bool expected = false;
+        if (!stopping_.compare_exchange_strong(expected, true))
+            return;
+        std::thread([this] {
+            Stop();
+            stopping_.store(false);
+        }).detach();
     }
 
     void Shutdown() { Stop(); }
@@ -369,6 +444,17 @@ class SelHook
         {
             owner_ = owner;
             std::unique_lock<std::mutex> lk(m_);
+            // Reset every piece of per-run state. Without this a restart after Stop saw
+            // stop_ == true (the worker exited immediately) or a stale ready_ (Start returned
+            // before the new thread had initialised COM), which made the hook silently stop
+            // delivering selections after the engine had been toggled off and on.
+            stop_ = false;
+            failed_ = false;
+            ready_ = false;
+            hasPending_ = false;
+            stopToken_.store(false);
+            busy_.store(false);
+            busySinceMs_.store(0);
             thread_ = std::thread(&Worker::ThreadMain, this);
             cvReady_.wait_for(lk, std::chrono::seconds(5), [this] { return ready_ || failed_; });
             return !failed_;
@@ -379,10 +465,21 @@ class SelHook
             {
                 std::lock_guard<std::mutex> lk(m_);
                 stop_ = true;
+                stopToken_.store(true);
                 cv_.notify_all();
             }
             if (thread_.joinable())
                 thread_.join();
+        }
+
+        /// Ask the in-flight retrieval to give up without tearing the worker down.
+        ///
+        /// Used when a retrieval has been running long enough that it is almost certainly
+        /// stuck in a provider's COM call: the engine polls this token between steps, so a
+        /// clipboard-lock wait or a delay sleep aborts promptly.
+        void CancelCurrent()
+        {
+            stopToken_.store(true);
         }
 
         bool Enqueue(const SelectionRequest& req)
@@ -398,6 +495,45 @@ class SelHook
 
         bool Busy() const { return busy_.load(); }
 
+        /**
+         * Give up on a retrieval that has been running far too long.
+         *
+         * A third-party application can leave a UIAutomation call blocked even with the
+         * connection timeout in place, or hold the clipboard open indefinitely. When that
+         * happens `busy_` stays true forever and every later gesture is silently dropped —
+         * the "selection stops working after a while, but open windows still work" symptom.
+         *
+         * The token makes the engine abandon its own waiting loops; the worker clears `busy_`
+         * when the call finally returns. Calling this repeatedly is harmless.
+         */
+        void CancelIfRunningTooLong(std::chrono::milliseconds limit)
+        {
+            if (!busy_.load())
+                return;
+            const long long started = busySinceMs_.load();
+            if (started == 0)
+                return;
+            const long long now = NowMs();
+            if (now - started < limit.count())
+                return;
+            SHDBG("worker: running for %lldms, cancelling", now - started);
+            stopToken_.store(true);
+        }
+
+        bool BusyTooLong(std::chrono::milliseconds limit) const
+        {
+            if (!busy_.load())
+                return false;
+            const long long started = busySinceMs_.load();
+            return started != 0 && NowMs() - started >= limit.count();
+        }
+
+        static long long NowMs()
+        {
+            using namespace std::chrono;
+            return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+        }
+
       private:
         void ThreadMain()
         {
@@ -409,15 +545,18 @@ class SelHook
                 cvReady_.notify_all();
                 return;
             }
-            IUIAutomation* uia = nullptr;
-            HRESULT hr2 = CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
-                                           (void**)&uia);
+            IUIAutomation* uia = CreateUiaAutomation();
             {
                 std::lock_guard<std::mutex> lk(m_);
-                failed_ = FAILED(hr2) || !uia;
+                failed_ = !uia;
+                // `ready_` must be set on success: the waiter in Start() waits for
+                // `ready_ || failed_`, and leaving it false made every start block for the
+                // full 5s timeout even though the worker was healthy — 5s of frozen UI on
+                // each re-enable (and, before settings_set became async, a visible freeze).
+                ready_ = !failed_;
                 cvReady_.notify_all();
             }
-            if (FAILED(hr2) || !uia)
+            if (!uia)
             {
                 CoUninitialize();
                 return;
@@ -432,7 +571,9 @@ class SelHook
                     break;
                 SelectionRequest req = pending_;
                 hasPending_ = false;
+                stopToken_.store(false);
                 lk.unlock();
+                busySinceMs_.store(NowMs());
                 busy_.store(true);
                 {
                     HWND fgw = GetForegroundWindow();
@@ -456,7 +597,7 @@ class SelHook
                     CONTROLTYPEID endType = UIA_WindowControlTypeId;
                     std::atomic<RetrievalStage> stage{RetrievalStage::Idle};
                     bool ok = engine.GetSelectedText(req.retrievalHwnd, info, req.config,
-                                                     ClipboardLockMode::InterruptibleWait, nullptr, &stage, &endSeq,
+                                                     ClipboardLockMode::InterruptibleWait, &stopToken_, &stage, &endSeq,
                                                      &endType);
                     SHDBG("worker: GetSelectedText ok=%d textLen=%d method=%d posLevel=%d stage=%d stageName=%s",
                           (int)ok, (int)info.text.size(), (int)info.method, (int)info.posLevel, (int)stage.load(),
@@ -464,6 +605,7 @@ class SelHook
                     if (ok && owner_)
                         owner_->EmitSelection(info);
                 }
+                busySinceMs_.store(0);
                 busy_.store(false);
                 lk.lock();
             }
@@ -481,6 +623,15 @@ class SelHook
         bool stop_ = false;
         bool hasPending_ = false;
         std::atomic<bool> busy_{false};
+        /// When the current retrieval started (steady-clock ms, 0 = idle). Lets the host spot
+        /// a retrieval that has been stuck for a long time instead of silently dropping every
+        /// later selection.
+        std::atomic<long long> busySinceMs_{0};
+        /// Cancellation token handed to the engine so a retrieval blocked on the clipboard
+        /// lock (or on a slow provider's delays) can give up. Without it the engine's
+        /// `IsStopping()` was always false and `GetTextViaClipboard` could spin on the
+        /// clipboard lock forever, which also made `Stop()`'s join hang the caller.
+        std::atomic<bool> stopToken_{false};
         SelectionRequest pending_;
     };
 
@@ -771,6 +922,15 @@ class SelHook
             default: break;
         }
 
+        // A retrieval that has been running for far longer than any legitimate one is stuck in
+        // a third-party call. Cancel it so `busy_` can clear and later gestures are accepted
+        // again — otherwise selection silently stops working until the app is restarted.
+        if (worker_.BusyTooLong(std::chrono::seconds(10)))
+        {
+            SHDBG("dispatch: cancelling a stuck retrieval");
+            worker_.CancelIfRunningTooLong(std::chrono::seconds(10));
+        }
+
         if (shouldDetect && !worker_.Busy())
         {
             HWND fg = GetForegroundWindow();
@@ -831,6 +991,9 @@ class SelHook
   private:
 
     std::atomic<bool> running_{false};
+    /// True while an asynchronous stop is in progress, so a second request does not start a
+    /// concurrent teardown of the same threads.
+    std::atomic<bool> stopping_{false};
     SSelectionCb onSel_ = nullptr;
     SMouseCb onMouse_ = nullptr;
     SKeyCb onKey_ = nullptr;
@@ -950,6 +1113,12 @@ int32_t sh_start(void* handle, SSelectionCb onSel, SMouseCb onMouse, SKeyCb onKe
     if (!h)
         return 0;
     return h->Start(onSel, onMouse, onKey, user);
+}
+
+void sh_stop_async(void* handle)
+{
+    if (handle)
+        ((SelHook*)handle)->StopAsync();
 }
 
 void sh_stop(void* handle)

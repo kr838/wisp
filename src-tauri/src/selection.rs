@@ -97,6 +97,7 @@ struct Api {
     destroy: unsafe extern "C" fn(*mut c_void),
     start: unsafe extern "C" fn(*mut c_void, SelectionCb, MouseCb, KeyCb, *mut c_void) -> c_int,
     stop: unsafe extern "C" fn(*mut c_void),
+    stop_async: unsafe extern "C" fn(*mut c_void),
     is_running: unsafe extern "C" fn(*mut c_void) -> c_int,
     set_passive_mode: unsafe extern "C" fn(*mut c_void, c_int),
     set_clipboard_enabled: unsafe extern "C" fn(*mut c_void, c_int),
@@ -168,6 +169,7 @@ fn load_api() -> Result<Api, String> {
                 unsafe extern "C" fn(*mut c_void, SelectionCb, MouseCb, KeyCb, *mut c_void) -> c_int
             ),
             stop: sym!("sh_stop", unsafe extern "C" fn(*mut c_void)),
+            stop_async: sym!("sh_stop_async", unsafe extern "C" fn(*mut c_void)),
             is_running: sym!("sh_is_running", unsafe extern "C" fn(*mut c_void) -> c_int),
             set_passive_mode: sym!("sh_set_passive_mode", unsafe extern "C" fn(*mut c_void, c_int)),
             set_clipboard_enabled: sym!("sh_set_clipboard_enabled", unsafe extern "C" fn(*mut c_void, c_int)),
@@ -407,6 +409,25 @@ pub fn start(cfg: &HookConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Stop the hook without blocking the caller.
+///
+/// Teardown joins the engine's threads, and the retrieval thread may be inside a COM call to
+/// a third-party application. Called from the Tauri UI thread (tray toggle, settings save)
+/// that join could freeze the whole application — tray menu stops opening, windows stop
+/// repainting. This defers the teardown to the engine's own helper thread.
+pub fn stop_async() {
+    let h = HOOK.load(Ordering::SeqCst);
+    let Ok(api) = api() else { return };
+    if !h.is_null() && unsafe { (api.is_running)(h) } != 0 {
+        unsafe { (api.stop_async)(h) };
+    }
+}
+
+/// Blocking stop. Only for shutdown paths that run off the UI thread.
+///
+/// `cleanup` calls the engine directly; this wrapper exists for callers that want the
+/// blocking variant from a background thread.
+#[allow(dead_code)]
 pub fn stop() {
     let h = HOOK.load(Ordering::SeqCst);
     let Ok(api) = api() else { return };
@@ -450,14 +471,25 @@ pub fn write_clipboard(text: &str) -> bool {
     }
 }
 
+/// Release the engine, without letting a stuck native call block process exit.
+///
+/// The stop joins the engine's threads. The retrieval thread can be inside a COM call to a
+/// third-party application, so this runs the teardown on a detached thread and returns
+/// immediately. The process is exiting anyway; the OS reclaims the threads.
 pub fn cleanup() {
     let h = HOOK.swap(std::ptr::null_mut(), Ordering::SeqCst);
     if h.is_null() {
         return;
     }
     let Ok(api) = api() else { return };
-    unsafe {
-        (api.stop)(h);
-        (api.destroy)(h);
-    }
+    // Detach the handle address as a raw pointer: teardown runs on its own thread and the
+    // caller never waits, so a hung provider cannot delay the exit.
+    let addr = h as usize;
+    std::thread::spawn(move || {
+        let h = addr as *mut c_void;
+        unsafe {
+            (api.stop)(h);
+            (api.destroy)(h);
+        }
+    });
 }
