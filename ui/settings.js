@@ -68,8 +68,9 @@ function toast(m) {
 }
 
 // ---- saving ---------------------------------------------------------------
-// Edits auto-save (debounced) and confirm with a brief toast. Enter, and leaving the window,
-// force an immediate write.
+// Edits auto-save (debounced). Enter, and leaving the window, force an immediate write.
+// Saving is silent: a confirmation toast on every keystroke-batch was pure visual noise.
+// Only a FAILED write is surfaced, because that one needs the user's attention.
 let saveTimer = null
 let pendingPatch = null
 
@@ -81,7 +82,6 @@ async function flushSave() {
   pendingPatch = null
   try {
     S = await invoke('settings_set', { patch })
-    toast('已保存')
   } catch (err) {
     // Put the patch back so a retry (or Enter) can try again.
     pendingPatch = Object.assign({}, patch, pendingPatch || {})

@@ -1116,15 +1116,9 @@ fn toolbar_report_size(app: AppHandle, size: Value) {
 fn build_tray_menu(app: &AppHandle, s: &store::Settings) -> Option<Menu<tauri::Wry>> {
     let enable_item = CheckMenuItem::with_id(app, "enabled", "启用 Wisp", true, s.enabled, None::<&str>).ok()?;
     let settings_item = MenuItem::with_id(app, "settings", "打开设置…", true, None::<&str>).ok()?;
-    let show_item = MenuItem::with_id(app, "show", "显示悬浮条", true, None::<&str>).ok()?;
     let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>).ok()?;
-    let sep1 = PredefinedMenuItem::separator(app).ok()?;
-    let sep2 = PredefinedMenuItem::separator(app).ok()?;
-    let menu = Menu::with_items(
-        app,
-        &[&enable_item, &sep1, &settings_item, &show_item, &sep2, &quit_item],
-    )
-    .ok()?;
+    let sep = PredefinedMenuItem::separator(app).ok()?;
+    let menu = Menu::with_items(app, &[&enable_item, &sep, &settings_item, &quit_item]).ok()?;
     *app.state::<State>().tray_enabled_item.lock().unwrap() = Some(enable_item);
     Some(menu)
 }
@@ -1159,13 +1153,6 @@ fn on_tray_menu(app: &AppHandle, id: &str) {
             });
         }
         "settings" => show_settings(app),
-        "show" => {
-            // Asynchronous on purpose: the synchronous variant ran UIAutomation on the main
-            // thread and froze the whole app whenever the foreground application was busy.
-            if !selection::request_selection(true) {
-                crate::dlogf!("[app] tray 'show': no selection request queued");
-            }
-        }
         "quit" => {
             selection::cleanup();
             app.exit(0);

@@ -76,3 +76,34 @@ fn header_is_a_deep_drag_region_with_clickable_buttons() {
         "the result window must not offer a copy button"
     );
 }
+
+#[test]
+fn settings_does_not_toast_on_every_save() {
+    let js = read("../ui/settings.js");
+    // Auto-save is silent; a toast after each debounced write was constant visual noise while
+    // editing. Failures still notify.
+    assert!(
+        !js.contains("toast('已保存')"),
+        "saving must not pop a confirmation toast"
+    );
+    assert!(
+        js.contains("保存失败"),
+        "a failed write must still be reported to the user"
+    );
+}
+
+#[test]
+fn tray_menu_has_no_dead_show_item() {
+    let rs = read("src/lib.rs");
+    // 「显示悬浮条」 never did anything useful and is gone; the menu is enable/settings/quit.
+    assert!(
+        !rs.contains("显示悬浮条"),
+        "the tray menu must not contain the dead '显示悬浮条' item"
+    );
+    for id in ["enabled", "settings", "quit"] {
+        assert!(
+            rs.contains(&format!(r#"MenuItem::with_id(app, "{id}""#)),
+            "the tray menu must keep the {id} item"
+        );
+    }
+}
