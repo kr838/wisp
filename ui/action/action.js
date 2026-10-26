@@ -5,9 +5,13 @@
  * Renders a conversation: the action's answer is the first turn, and 追问 appends further
  * turns. Answers arrive as Markdown and are rendered with the vendored `marked`.
  *
- * Rendering strategy: while streaming, text is appended as PLAIN text (re-parsing Markdown
- * on every chunk would be wasteful and would fight the caret), then re-rendered as Markdown
- * once the turn completes.
+ * Rendering strategy: the Markdown is re-parsed DURING streaming, throttled to ~60ms with a
+ * trailing render, so lists, headings and code blocks take shape immediately instead of
+ * appearing as raw syntax until the turn ends. A CSS pseudo-element supplies the caret, so
+ * re-rendering does not fight it.
+ *
+ * Scrolling: a turn is anchored at the TOP of the viewport and grows downward, so the answer
+ * can be read from its first line. It is never pinned to the bottom.
  *
  * Every panel is its own window (`action-1`, `action-2`, …), so this script never has to
  * coordinate with another panel's state.
@@ -73,14 +77,20 @@ function renderMarkdown(el, text) {
     el.textContent = text
   }
   // Links must not navigate the webview; hand them to the OS browser.
-  for (const a of el.querySelectorAll('a[href]')) {
-    const href = a.getAttribute('href')
-    a.addEventListener('click', (e) => {
-      e.preventDefault()
-      if (/^https?:/i.test(href)) invoke('open_external', { url: href })
-    })
-  }
+  //
+  // No listeners are attached here: this runs on every throttled streaming render, and
+  // attaching per-anchor handlers would pile them up on the cell elements. The delegated
+  // handler below covers anchors from every render.
 }
+
+// One delegated handler for every link, however many times the Markdown is re-rendered.
+els.thread.addEventListener('click', (e) => {
+  const a = e.target.closest('a[href]')
+  if (!a || !els.thread.contains(a)) return
+  e.preventDefault()
+  const href = a.getAttribute('href')
+  if (/^https?:/i.test(href)) invoke('open_external', { url: href })
+})
 
 // ---- ui helpers -------------------------------------------------------------
 
@@ -105,8 +115,20 @@ function setBusy(busy) {
   if (busy) els.retry.hidden = true
 }
 
-function scrollThread() {
-  els.thread.scrollTop = els.thread.scrollHeight
+/**
+ * Scroll so the current turn starts at the TOP of the viewport.
+ *
+ * The answer used to be pinned to the bottom on every chunk, which dragged the reader along
+ * and made it impossible to start at line 1 — you had to wait for the whole reply and then
+ * scroll back up. The turn now stays anchored at the top and content grows downward.
+ *
+ * For a follow-up the anchor is the question bubble, so the question and the answer below it
+ * are read in order; for the first turn there is no bubble and the answer itself is the anchor.
+ */
+function scrollToTurnTop(wrap) {
+  const prev = wrap.previousElementSibling
+  const anchor = prev && prev.classList.contains('q') ? prev : wrap
+  els.thread.scrollTop = Math.max(0, anchor.offsetTop - 4)
 }
 
 /** Append a question bubble for a follow-up turn. */
@@ -115,7 +137,7 @@ function addQuestion(text) {
   q.className = 'q'
   q.textContent = text
   els.thread.appendChild(q)
-  scrollThread()
+  scrollToTurnTop(q)
 }
 
 /** Open a new, empty answer block and return its markdown container. */
@@ -123,31 +145,53 @@ function beginAnswer() {
   const wrap = document.createElement('div')
   wrap.className = 'a'
   const md = document.createElement('div')
-  md.className = 'md'
+  // `streaming` drives the blinking caret (a CSS ::after), so re-rendering the Markdown does
+  // not have to preserve a caret element inside the parsed HTML.
+  md.className = 'md streaming'
   wrap.appendChild(md)
   els.thread.appendChild(wrap)
   currentAnswer = md
   currentText = ''
+  scrollToTurnTop(wrap)
   return md
 }
 
-/** Stream raw text into the current answer (plain text + caret). */
+// Live Markdown while streaming.
+//
+// Rendering only when the turn finished meant the user stared at raw text (or at a blank
+// block) for the whole generation. Re-parsing on every chunk is wasteful, so renders are
+// throttled: at most one per RENDER_INTERVAL_MS, with a trailing render guaranteed.
+let renderTimer = null
+let lastRenderAt = 0
+const RENDER_INTERVAL_MS = 60
+
+function scheduleMarkdownRender() {
+  if (renderTimer) return
+  const now = performance.now()
+  const wait = Math.max(0, RENDER_INTERVAL_MS - (now - lastRenderAt))
+  renderTimer = setTimeout(() => {
+    renderTimer = null
+    lastRenderAt = performance.now()
+    if (currentAnswer) renderMarkdown(currentAnswer, currentText)
+  }, wait)
+}
+
+/** Stream raw text into the current answer, rendered as Markdown as it arrives. */
 function appendChunk(text) {
   if (!currentAnswer) beginAnswer()
   currentText += text
-  currentAnswer.textContent = currentText
-  const caret = document.createElement('span')
-  caret.className = 'caret'
-  currentAnswer.appendChild(caret)
-  scrollThread()
+  scheduleMarkdownRender()
+  // No scrolling here: the turn stays anchored at the top so it can be read from line 1.
 }
 
-/** Finish the current answer: render its Markdown and drop the caret. */
+/** Finish the current answer: final Markdown render and drop the caret. */
 function finishAnswer(finalText) {
   if (typeof finalText === 'string' && finalText && !currentText) currentText = finalText
   if (!currentAnswer) beginAnswer()
+  clearTimeout(renderTimer)
+  renderTimer = null
   renderMarkdown(currentAnswer, currentText)
-  scrollThread()
+  currentAnswer.classList.remove('streaming')
 }
 
 function paintReasoning() {

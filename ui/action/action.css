@@ -85,16 +85,20 @@ html, body {
   gap: 8px;
   padding: 5px 8px 5px 14px;
   flex: 0 0 auto;
+  /* Last-resort clip: an extremely long action name must not push the window buttons out of
+     the header. The name itself is never ellipsized in practice — the model name yields. */
+  overflow: hidden;
   /* Dragging is provided by data-tauri-drag-region; the buttons opt out via no-drag. */
 }
+/* The action name is the primary label and must never be truncated: when the window narrows,
+   the model name is what gets ellipsized (see .meta .model). `.head` clips as a last resort
+   so an unusually long action name cannot push the window buttons out of view. */
 .name {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
 }
 .name::before {
   content: '';
@@ -111,13 +115,17 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
+  /* Shrinks first and hardest: the model name is the only part allowed to disappear when the
+     header runs out of room. */
   flex: 0 1 auto;
   min-width: 0;
+  overflow: hidden;
   margin-left: 2px;
 }
 .meta .model {
   font-size: 11.5px;
   color: var(--muted);
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -208,9 +216,17 @@ html, body {
 
 .a { -webkit-user-select: text; user-select: text; }
 .a + .a { margin-top: 14px; }
-.a .caret {
-  display: inline-block; width: 2px; height: 15px; margin-left: 2px;
-  vertical-align: text-bottom; background: var(--accent);
+/* Streaming caret. It is a pseudo-element on the last block rather than a real node, so the
+   Markdown can be re-parsed on every chunk without the caret being thrown away with the
+   previous HTML. */
+.md.streaming > *:last-child::after {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -0.15em;
+  background: var(--accent);
   animation: blink 1s step-start infinite;
 }
 @keyframes blink { 50% { opacity: 0; } }

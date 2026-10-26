@@ -107,3 +107,87 @@ fn tray_menu_has_no_dead_show_item() {
         );
     }
 }
+
+#[test]
+fn streaming_renders_markdown_live_and_anchors_at_the_top() {
+    let js = read("../ui/action/action.js");
+    // Markdown must be parsed while streaming, not only when the turn finishes.
+    assert!(
+        js.contains("scheduleMarkdownRender"),
+        "streaming must schedule a live Markdown render"
+    );
+    assert!(
+        !js.contains("currentAnswer.textContent = currentText"),
+        "chunks must not be appended as plain text only"
+    );
+    // The view must not be pinned to the bottom on every chunk: a reader starts at line 1.
+    assert!(
+        !js.contains("scrollTop = els.thread.scrollHeight"),
+        "the thread must not auto-scroll to the bottom while streaming"
+    );
+    assert!(
+        js.contains("scrollToTurnTop"),
+        "a turn must be anchored at the top of the viewport"
+    );
+    // The caret is a CSS pseudo-element so re-rendering does not destroy it.
+    let css = read("../ui/action/action.css");
+    assert!(css.contains(".md.streaming"), "the streaming caret must be CSS-driven");
+}
+
+#[test]
+fn action_name_outranks_model_name_when_narrowing() {
+    let css = read("../ui/action/action.css");
+    // The action name is the primary label: never shrunk or ellipsized.
+    let name = css
+        .split(".name {")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .unwrap_or_default();
+    assert!(
+        name.contains("flex: 0 0 auto"),
+        "the action name must not shrink"
+    );
+    assert!(
+        !name.contains("text-overflow: ellipsis"),
+        "the action name must never be ellipsized"
+    );
+    // The model name carries the ellipsis instead.
+    let model = css
+        .split(".meta .model {")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .unwrap_or_default();
+    assert!(
+        model.contains("text-overflow: ellipsis"),
+        "the model name is the part that gets ellipsized"
+    );
+}
+
+#[test]
+fn success_toast_does_not_echo_the_probe_reply() {
+    let js = read("../ui/settings.js");
+    assert!(
+        !js.contains("'连接成功：'"),
+        "a successful connection must not append the model's 'ok' reply"
+    );
+    assert!(js.contains("'连接成功'"), "the success message must be plain");
+}
+
+#[test]
+fn ui_theme_follows_the_backdrop_so_dark_mode_gets_light_text() {
+    let rs = read("src/lib.rs");
+    assert!(
+        rs.contains("fn resolve_ui_theme"),
+        "the theme must be resolved from a single source of truth"
+    );
+    // material_dark must take precedence; otherwise a dark backdrop keeps black text.
+    let body = rs
+        .split("fn resolve_ui_theme")
+        .nth(1)
+        .and_then(|s| s.split("\n}").next())
+        .unwrap_or_default();
+    assert!(
+        body.contains("\"dark\" => \"dark\""),
+        "an explicitly dark backdrop must force the dark (light-text) theme"
+    );
+}

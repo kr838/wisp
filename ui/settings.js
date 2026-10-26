@@ -415,10 +415,17 @@ async function testProvider(p, btn) {
   const original = btn.textContent
   btn.textContent = '测试中'
   btn.disabled = true
-  const res = await invoke('test_provider', { provider: p })
-  btn.disabled = false
-  btn.textContent = original
-  toast(res.ok ? '连接成功：' + res.message : '连接失败：' + res.message)
+  try {
+    const res = await invoke('test_provider', { provider: p })
+    // On success the model's own reply ("ok") is not useful feedback — it is just the probe
+    // instruction being echoed back. The failure text, on the other hand, is the whole point.
+    toast(res.ok ? '连接成功' : '连接失败：' + res.message)
+  } catch (err) {
+    toast('连接失败：' + (err && err.message ? err.message : err))
+  } finally {
+    btn.disabled = false
+    btn.textContent = original
+  }
 }
 
 // ---- about ----

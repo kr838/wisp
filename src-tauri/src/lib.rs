@@ -231,6 +231,27 @@ fn settings_get() -> Value {
     settings_json(&store::load())
 }
 
+/// Resolve the light/dark variant that the webviews should paint with.
+///
+/// Two settings exist and they must not disagree: `material_dark` decides the native
+/// backdrop, `theme` decides the text colours. When they were independent, choosing a dark
+/// material with a light "toolbar theme" produced black text on dark acrylic — unreadable.
+/// The backdrop is the stronger signal (it is what the text sits on), so `material_dark`
+/// wins whenever it is explicit and `theme` is only the fallback.
+fn resolve_ui_theme(s: &store::Settings) -> &'static str {
+    match s.material_dark.as_str() {
+        "dark" => "dark",
+        "light" => "light",
+        _ => {
+            if s.theme == "dark" {
+                "dark"
+            } else {
+                "light"
+            }
+        }
+    }
+}
+
 /// Appearance values the windows need to paint themselves. Kept separate from
 /// `settings_get` so the toolbar/result windows can fetch just this on every open (the
 /// material and tint can change while they are hidden).
@@ -238,7 +259,7 @@ fn settings_get() -> Value {
 fn ui_prefs() -> Value {
     let s = store::load();
     json!({
-        "theme": s.theme,
+        "theme": resolve_ui_theme(&s),
         "material": s.material,
         "glassOpacity": s.glass_opacity,
         "compact": s.compact,
