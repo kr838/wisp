@@ -29,6 +29,7 @@
 
 mod ai;
 mod chat;
+mod panel_size;
 mod panels;
 mod selection;
 pub mod sse;
@@ -117,6 +118,13 @@ struct State {
     /// Result-window geometry, remembered across panels so a resized panel reopens at the
     /// size the user chose instead of the hard-coded default.
     panel_size: Mutex<Option<(f64, f64)>>,
+    /// Pending resize for each panel, cancelled and restarted on every `Resized` event. Only
+    /// the final size of a drag is committed, so the intermediate sizes a drag produces never
+    /// become the remembered one.
+    panel_resize_timers: Mutex<HashMap<String, u64>>,
+    /// Incremented for every resize debounce; a timer only commits if it still owns the
+    /// current token.
+    panel_resize_epoch: AtomicU64,
 }
 
 impl Default for State {
@@ -131,6 +139,8 @@ impl Default for State {
             panel_seq: AtomicU64::new(0),
             tray_enabled_item: Mutex::new(None),
             panel_size: Mutex::new(None),
+            panel_resize_timers: Mutex::new(HashMap::new()),
+            panel_resize_epoch: AtomicU64::new(0),
         }
     }
 }
@@ -779,15 +789,64 @@ fn round_window_corners(w: &WebviewWindow) {
     }
 }
 
+/// How long the window must stay at a size before that size is remembered.
+///
+/// A border drag emits `Resized` continuously; committing on each event would store whatever
+/// intermediate size happened to be current when the user let go. Waiting for a short quiet
+/// period means only the final size of a drag is recorded.
+const RESIZE_SETTLE_MS: u64 = 450;
+
+/// Debounce a resize, then remember it if it is a real change.
+fn remember_panel_size(app: &AppHandle, label: &str, width: u32, height: u32, scale: f64) {
+    let (w, h) = panel_size::physical_to_logical(width, height, scale);
+    let token = app.state::<State>().panel_resize_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    app.state::<State>().panel_resize_timers.lock().unwrap().insert(label.to_string(), token);
+
+    let app2 = app.clone();
+    let label = label.to_string();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(RESIZE_SETTLE_MS)).await;
+        let st = app2.state::<State>();
+        let owns = {
+            let mut timers = st.panel_resize_timers.lock().unwrap();
+            // A later resize replaced the token, so this timer is stale: the drag continued and
+            // a newer timer will record the real final size.
+            if timers.get(&label).copied() == Some(token) {
+                timers.remove(&label);
+                true
+            } else {
+                false
+            }
+        };
+        if !owns {
+            return;
+        }
+        // The window may have been closed (or maximised) during the settle window.
+        if let Some(w) = app2.get_webview_window(&label) {
+            if w.is_maximized().unwrap_or(false) {
+                return;
+            }
+        } else {
+            return;
+        }
+        let mut slot = st.panel_size.lock().unwrap();
+        let current = *slot;
+        if panel_size::should_replace(current, (w, h)) {
+            crate::dlogf!("[panel] remember size {:.0}x{:.0} (was {:?})", w, h, current);
+            *slot = Some((w, h));
+        }
+    });
+}
+
 fn build_action(app: &AppHandle, label: &str) -> Result<(), String> {
     // Reuse the size the user last chose, so resizing a panel has an effect on the next one.
-    let (w, h) = app.state::<State>().panel_size.lock().unwrap().unwrap_or((560.0, 460.0));
+    let (w, h) = app.state::<State>().panel_size.lock().unwrap().unwrap_or(panel_size::DEFAULT_PANEL_SIZE);
     // One surface only: the window itself is the frosted panel (acrylic/mica + rounded
     // corners). The webview paints no background and no inset card.
     let built = WebviewWindowBuilder::new(app, label, WebviewUrl::App("action/index.html".into()))
         .title("Wisp")
         .inner_size(w, h)
-        .min_inner_size(360.0, 200.0)
+        .min_inner_size(panel_size::MIN_PANEL_SIZE.0, panel_size::MIN_PANEL_SIZE.1)
         .decorations(false)
         .transparent(true)
         // NOT always-on-top: several result panels are meant to stay open side by side, and a
@@ -1601,20 +1660,22 @@ pub fn run() {
             }
             // Remember the panel's size so the next result opens at the size the user chose.
             tauri::WindowEvent::Resized(size) => {
-                if window.label().starts_with("action") {
-                    // Only the restored size is worth remembering: a maximised window reports
-                    // the screen size here, and storing that would make every later panel open
-                    // full-screen instead of at the size the user picked.
-                    if window.is_maximized().unwrap_or(false) {
-                        return;
-                    }
-                    // `size` is physical; convert to logical for the builder.
-                    let scale = window.scale_factor().unwrap_or(1.0).max(0.1);
-                    if let Some(app) = window.app_handle().try_state::<State>() {
-                        let mut slot = app.panel_size.lock().unwrap();
-                        *slot = Some((size.width as f64 / scale, size.height as f64 / scale));
-                    }
+                if !window.label().starts_with("action") {
+                    return;
                 }
+                // A maximised window reports the screen size here; remembering that would make
+                // every later panel open full-screen. Snap layouts are skipped for the same
+                // reason — they are a window manager action, not a size the user picked.
+                if window.is_maximized().unwrap_or(false) {
+                    return;
+                }
+                // `window.app_handle()` returns the handle itself; the managed state only has
+                // to exist so the helper can read it later.
+                let app = window.app_handle().clone();
+                if app.try_state::<State>().is_none() {
+                    return;
+                }
+                remember_panel_size(&app, window.label(), size.width, size.height, window.scale_factor().unwrap_or(1.0));
             }
             _ => {}
         })
