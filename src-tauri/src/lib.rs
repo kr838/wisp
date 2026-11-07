@@ -338,6 +338,16 @@ fn ui_prefs() -> Value {
     })
 }
 
+/// Append a line to the diagnostic log from the renderer.
+///
+/// Only does anything when `WISP_DEBUG=1`. Exists so `--selftest-theme` can report what the
+/// windows are actually painting with: the theme regression ("the background changes but the
+/// text does not") cannot be detected from the Rust side alone.
+#[tauri::command]
+fn debug_log(message: String) {
+    crate::dlogf!("{message}");
+}
+
 #[tauri::command]
 fn app_info() -> Value {
     json!({
@@ -372,6 +382,23 @@ async fn settings_set(app: AppHandle, patch: Value) -> Value {
     update_tray(&app, &next);
     // Material / tint changes are native, so they must be pushed to the live windows.
     apply_material_all(&app);
+    // The text colours live in the webviews, which only read `ui_prefs` when they open.
+    // Switching theme in the settings window used to repaint the native backdrop while every
+    // already-open result window kept its old text colour — white text on a light surface (or
+    // black on dark). Push the full appearance to all floating windows as well, so the material
+    // switching to/from "none" (which changes whether the surface is opaque) also applies live.
+    let appearance = json!({
+        "theme": resolve_ui_theme(&next),
+        "material": next.material,
+        "glassOpacity": next.glass_opacity,
+    });
+    crate::dlogf!("[app] appearance changed: {appearance}");
+    let _ = app.emit_to("toolbar", "ui-theme", appearance.clone());
+    for (label, _) in app.webview_windows() {
+        if label.starts_with("action-") {
+            let _ = app.emit_to(&label, "ui-theme", appearance.clone());
+        }
+    }
     let _ = app.emit("settings-changed", settings_json(&next));
     settings_json(&next)
 }
@@ -433,7 +460,11 @@ fn toolbar_get_state() -> Value {
         .unwrap_or_else(|| "auto".into());
     json!({
         "actions": s.actions.iter().filter(|a| a.enabled).collect::<Vec<_>>(),
-        "theme": s.theme,
+        // Resolved, not the raw `theme` setting: this is the value the toolbar paints its text
+        // with, and it must match the backdrop the native layer applied. Returning `s.theme`
+        // here made the toolbar keep light-coloured text on a dark surface whenever the
+        // material followed the system.
+        "theme": resolve_ui_theme(&s),
         "compact": s.compact,
         "hasProvider": prov.is_some(),
         "thinkingLevel": level,
@@ -1442,6 +1473,7 @@ pub fn run() {
             settings_set,
             settings_reset,
             app_info,
+            debug_log,
             test_provider,
             open_settings,
             open_external,
@@ -1698,6 +1730,45 @@ pub fn run() {
                     crate::dlogf!("TOGGLE done: the UI thread was never blocked");
                 });
             }
+
+            // `--selftest-theme` switches the theme through `settings_set` (the path the
+            // settings window uses) and logs what each window reports back, so the
+            // "background changes but text does not" regression can be caught without a
+            // human looking at the screen.
+            if std::env::args().any(|a| a == "--selftest-theme") {
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    for (i, (material_dark, theme)) in
+                        [("dark", "light"), ("light", "dark")].into_iter().enumerate()
+                    {
+                        let _ = settings_set(
+                            h.clone(),
+                            json!({ "materialDark": material_dark, "theme": theme }),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        // Ask every panel what it is actually painting with.
+                        let mut reported = Vec::new();
+                        for (label, w) in h.webview_windows() {
+                            if !label.starts_with("action-") {
+                                continue;
+                            }
+                            let ok = w
+                                .eval(
+                                    "window.__reportAppearance && window.__reportAppearance()",
+                                )
+                                .is_ok();
+                            reported.push(format!("{label}:eval={ok}"));
+                        }
+                        crate::dlogf!(
+                            "THEME step {} materialDark={material_dark} theme={theme} windows=[{}]",
+                            i + 1,
+                            reported.join(", ")
+                        );
+                    }
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -1744,9 +1815,22 @@ pub fn run() {
             // keeps black text on a backdrop that just turned dark.
             tauri::WindowEvent::ThemeChanged(_) => {
                 let app = window.app_handle().clone();
-                if store::load().material_dark == "auto" {
-                    let theme = resolve_ui_theme(&store::load());
-                    let _ = app.emit_to(window.label(), "ui-theme", theme);
+                let s = store::load();
+                // Only when the surface follows the OS. Broadcast rather than replying to the
+                // sending window: every open panel shows the same theme and must switch
+                // together, not just the one whose event happened to arrive.
+                if s.material_dark == "auto" {
+                    let appearance = json!({
+                        "theme": resolve_ui_theme(&s),
+                        "material": s.material,
+                        "glassOpacity": s.glass_opacity,
+                    });
+                    let _ = app.emit_to("toolbar", "ui-theme", appearance.clone());
+                    for (label, _) in app.webview_windows() {
+                        if label.starts_with("action-") {
+                            let _ = app.emit_to(&label, "ui-theme", appearance.clone());
+                        }
+                    }
                 }
             }
             _ => {}

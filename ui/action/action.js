@@ -204,13 +204,23 @@ function paintReasoning() {
   els.thinkState.textContent = streaming ? '思考中…' : '已完成'
 }
 
+/**
+ * Paint the window with an appearance payload: theme, material and tint opacity.
+ *
+ * Shared by the initial load (`ui_prefs`) and the live `ui-theme` event, so a theme switched
+ * in the settings window repaints this window's text colours immediately instead of leaving
+ * the old ones on a newly-coloured surface.
+ */
+function paintAppearance(p) {
+  const el = document.documentElement
+  el.setAttribute('data-theme', p.theme === 'dark' ? 'dark' : 'light')
+  el.setAttribute('data-material', p.material || 'mica')
+  el.style.setProperty('--glass-a', String(p.glassOpacity ?? 0.62))
+}
+
 async function applyAppearance() {
   try {
-    const p = await invoke('ui_prefs')
-    const el = document.documentElement
-    el.setAttribute('data-theme', p.theme === 'dark' ? 'dark' : 'light')
-    el.setAttribute('data-material', p.material || 'mica')
-    el.style.setProperty('--glass-a', String(p.glassOpacity ?? 0.62))
+    paintAppearance(await invoke('ui_prefs'))
   } catch {
     /* keep defaults */
   }
@@ -404,9 +414,30 @@ onOwn('action-aborted', () => {
   if (currentText) finishAnswer()
   setEmpty(currentText ? '' : '已停止。')
 })
-// The OS switched light/dark while this window was open and the material follows the system.
+// The theme or material changed while this window was open. Re-paint from the payload the
+// backend resolved, rather than re-deriving it here — that keeps surface and text in sync.
 onOwn('ui-theme', (e) => {
-  document.documentElement.setAttribute('data-theme', e.payload === 'dark' ? 'dark' : 'light')
+  if (e && e.payload && typeof e.payload === 'object') paintAppearance(e.payload)
 })
 
 begin()
+
+/**
+ * Diagnostic hook used by `--selftest-theme`: report the colours this window is painting with.
+ *
+ * The theme regression ("background changes, text does not") is invisible to a structural
+ * test, so the app can ask each open window for its computed colours and log them.
+ */
+window.__reportAppearance = () => {
+  const el = document.documentElement
+  const cs = getComputedStyle(el)
+  invoke('debug_log', {
+    message:
+      `PANEL ${myLabel} data-theme=${el.getAttribute('data-theme')} ` +
+      `data-material=${el.getAttribute('data-material')} ` +
+      `fg=${cs.getPropertyValue('--fg').trim()} ` +
+      `body=${getComputedStyle(document.body).color} ` +
+      `bg=${cs.getPropertyValue('--bg').trim()}`
+  })
+  return true
+}

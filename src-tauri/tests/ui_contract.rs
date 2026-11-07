@@ -236,3 +236,48 @@ fn unusable_providers_are_visible_not_silently_skipped() {
         "adding a provider must make it the default when none is set"
     );
 }
+
+#[test]
+fn switching_theme_live_repaints_open_windows() {
+    let rs = read("src/lib.rs");
+
+    // Changing the theme in settings must push the resolved appearance to every floating
+    // window. Without this the native backdrop changed while the webviews kept their old text
+    // colours — the "background changes, text does not" bug.
+    let setter = rs
+        .split("async fn settings_set")
+        .nth(1)
+        .and_then(|s| s.split("\n}").next())
+        .unwrap_or_default();
+    assert!(
+        setter.contains(r#""ui-theme""#),
+        "settings_set must notify windows that the theme changed"
+    );
+    assert!(
+        setter.contains("appearance"),
+        "settings_set must send theme + material + opacity together"
+    );
+
+    // The toolbar's own state must report the RESOLVED theme, not the raw setting, or it
+    // paints text in a colour that disagrees with the backdrop the native layer applied.
+    let state = rs
+        .split("fn toolbar_get_state")
+        .nth(1)
+        .and_then(|s| s.split("\n}").next())
+        .unwrap_or_default();
+    assert!(
+        state.contains("resolve_ui_theme"),
+        "toolbar_get_state must return the resolved theme"
+    );
+
+    // Both webviews must apply the live payload.
+    assert!(
+        read("../ui/action/action.js").contains("function paintAppearance"),
+        "the result window needs a shared appearance painter"
+    );
+    assert!(
+        read("../ui/toolbar/toolbar.js").contains("onOwn('ui-theme'")
+            || read("../ui/toolbar/toolbar.js").contains("listen('ui-theme'"),
+        "the toolbar must react to the live theme event"
+    );
+}
