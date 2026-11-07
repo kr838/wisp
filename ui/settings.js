@@ -310,16 +310,26 @@ function renderModels() {
     // Resolve the CURRENT provider object on every edit (stale references used to discard
     // every keystroke after the first).
     const cur = () => (S.providers || []).find((x) => x.id === p.id) || p
+    // A provider is only usable with BOTH an endpoint and a model name. Anything less is
+    // skipped when choosing a provider, so it must be labelled — otherwise a newly added card
+    // looks active while every action keeps silently using the first provider.
+    const complete = !!(p.apiBase || '').trim() && !!(p.model || '').trim()
     const isDefault = (S.defaultProviderId || '') === p.id || (!S.defaultProviderId && (S.providers || [])[0] === p)
     const card = el('div', { class: 'item-card' })
     card.appendChild(el('div', { class: 'item-head' }, [
-      el('span', { class: 'swatch', style: 'background:var(--accent)' }),
+      el('span', { class: 'swatch', style: `background:${complete ? 'var(--accent)' : 'var(--muted)'}` }),
       el('div', { class: 'grow' }, [
-        el('div', { class: 'nm' }, [el('span', { text: p.name || '未命名' }), isDefault ? el('span', { class: 'badge', text: '默认' }) : null]),
-        el('div', { class: 'sub', text: (p.model || '未设置') + ' · ' + (p.apiBase || '未设置') })
+        el('div', { class: 'nm' }, [
+          el('span', { text: p.name || '未命名' }),
+          complete ? null : el('span', { class: 'badge danger', text: '缺少地址或模型' }),
+          isDefault && complete ? el('span', { class: 'badge', text: '默认' }) : null
+        ]),
+        el('div', { class: 'sub', text: (p.model || '未设置模型') + ' · ' + (p.apiBase || '未设置地址') })
       ]),
       el('div', { class: 'item-actions' }, [
-        isDefault ? null : el('button', { class: 'btn sm', text: '设为默认', onclick: () => saveNow({ defaultProviderId: p.id }).then(() => { toast('已设为默认'); render() }) }),
+        isDefault || !complete
+          ? null
+          : el('button', { class: 'btn sm', text: '设为默认', onclick: () => saveNow({ defaultProviderId: p.id }).then(() => { toast('已设为默认'); render() }) }),
         el('button', { class: 'btn sm', text: '测试', onclick: (e) => testProvider(cur(), e.target) }),
         el('button', { class: 'btn sm danger', text: '删除', onclick: () => { S.providers = S.providers.filter((x) => x.id !== p.id); const patch = { providers: S.providers, defaultProviderId: S.defaultProviderId === p.id ? '' : S.defaultProviderId }; saveNow(patch).then(render) } })
       ])
@@ -405,8 +415,14 @@ function renderModels() {
     text: '添加提供商',
     onclick: () => {
       S.providers = S.providers || []
-      S.providers.push({ id: genId('prov'), name: '', apiBase: '', apiKey: '', model: '', temperature: 0.7, thinking: 'auto', headers: [] })
-      saveNow({ providers: S.providers }).then(render)
+      const id = genId('prov')
+      S.providers.push({ id, name: '', apiBase: '', apiKey: '', model: '', temperature: 0.7, thinking: 'auto', headers: [] })
+      // Make the new provider the default as soon as it is complete. Without this, a newly
+      // added provider is skipped until the user also remembers to press 设为默认, and every
+      // action keeps using the old one.
+      const patch = { providers: S.providers }
+      if (!(S.defaultProviderId || '').trim()) patch.defaultProviderId = id
+      saveNow(patch).then(render)
     }
   })]))
   content.appendChild(frag)

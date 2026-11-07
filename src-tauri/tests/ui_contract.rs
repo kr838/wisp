@@ -191,3 +191,48 @@ fn ui_theme_follows_the_backdrop_so_dark_mode_gets_light_text() {
         "an explicitly dark backdrop must force the dark (light-text) theme"
     );
 }
+
+#[test]
+fn dark_mode_follows_the_system_when_the_material_does() {
+    let rs = read("src/lib.rs");
+    let body = rs
+        .split("fn resolve_ui_theme")
+        .nth(1)
+        .and_then(|s| s.split("\n}").next())
+        .unwrap_or_default();
+    // With "auto" the OS decides; falling back to the manual `theme` is what produced a dark
+    // backdrop with black text.
+    assert!(
+        body.contains("window_theme_is_dark"),
+        "the auto branch must consult the system theme, not the manual theme setting"
+    );
+    assert!(
+        rs.contains("fn window_theme_is_dark"),
+        "the system theme must be read from Windows"
+    );
+    // Already-open windows have to react when the OS switches.
+    assert!(
+        rs.contains("WindowEvent::ThemeChanged"),
+        "an open window must repaint when the system theme changes"
+    );
+    assert!(
+        read("../ui/action/action.js").contains("onOwn('ui-theme'"),
+        "the result window must handle the live theme event"
+    );
+}
+
+#[test]
+fn unusable_providers_are_visible_not_silently_skipped() {
+    let js = read("../ui/settings.js");
+    // Selection skips providers missing an endpoint or model; the UI must say so, otherwise
+    // the user sees several cards while every action uses the first one.
+    assert!(
+        js.contains("缺少地址或模型"),
+        "an incomplete provider must be labelled"
+    );
+    // A newly added provider becomes the default so it takes effect without a second step.
+    assert!(
+        js.contains("patch.defaultProviderId = id"),
+        "adding a provider must make it the default when none is set"
+    );
+}

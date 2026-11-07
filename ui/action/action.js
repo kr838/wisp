@@ -404,5 +404,9 @@ onOwn('action-aborted', () => {
   if (currentText) finishAnswer()
   setEmpty(currentText ? '' : '已停止。')
 })
+// The OS switched light/dark while this window was open and the material follows the system.
+onOwn('ui-theme', (e) => {
+  document.documentElement.setAttribute('data-theme', e.payload === 'dark' ? 'dark' : 'light')
+})
 
 begin()

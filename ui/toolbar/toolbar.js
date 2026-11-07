@@ -155,6 +155,12 @@ listen('settings-changed', () => {
     render()
   })
 })
+// The OS switched light/dark while the material follows the system.
+listen('ui-theme', (e) => {
+  state.theme = e.payload === 'dark' ? 'dark' : 'light'
+  document.documentElement.setAttribute('data-theme', state.theme)
+  render()
+})
 
 /// Appearance (theme + tint) is applied natively; here only the tint opacity and theme are
 /// set on the DOM.

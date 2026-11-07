@@ -200,12 +200,17 @@ fn settings_json(s: &store::Settings) -> Value {
     })
 }
 
+/// Pick the provider for an action.
+///
+/// Selection order: the action's own choice, then the default, then the first usable one.
+///
+/// "Usable" means it has both an API base and a model name — a provider missing either cannot
+/// serve a request. That filter caused a confusing bug: a newly added provider is blank, so it
+/// was silently skipped and every action kept using the first one, with nothing in the UI
+/// explaining why. The filter stays (sending a request without a model cannot work), but the
+/// settings UI now marks a provider as incomplete so the reason is visible.
 fn pick_provider(s: &store::Settings, action_provider: Option<&str>) -> Option<store::Provider> {
-    let usable: Vec<&store::Provider> = s
-        .providers
-        .iter()
-        .filter(|p| !p.api_base.trim().is_empty() && !p.model.trim().is_empty())
-        .collect();
+    let usable: Vec<&store::Provider> = s.providers.iter().filter(|p| provider_is_usable(p)).collect();
     if usable.is_empty() {
         return None;
     }
@@ -220,6 +225,11 @@ fn pick_provider(s: &store::Settings, action_provider: Option<&str>) -> Option<s
         }
     }
     Some(usable[0].clone())
+}
+
+/// A provider can only be used when it has both an endpoint and a model name.
+pub fn provider_is_usable(p: &store::Provider) -> bool {
+    !p.api_base.trim().is_empty() && !p.model.trim().is_empty() && !p.id.trim().is_empty()
 }
 
 fn urlencode(s: &str) -> String {
@@ -247,19 +257,71 @@ fn settings_get() -> Value {
 /// backdrop, `theme` decides the text colours. When they were independent, choosing a dark
 /// material with a light "toolbar theme" produced black text on dark acrylic — unreadable.
 /// The backdrop is the stronger signal (it is what the text sits on), so `material_dark`
-/// wins whenever it is explicit and `theme` is only the fallback.
+/// wins whenever it is explicit.
+///
+/// When the material follows the system, the *system* decides — not `theme`. Only reading
+/// `theme` here was the bug behind "it turns dark by itself and the text is black": the
+/// native backdrop switched at sunset while the CSS colours stayed light.
 fn resolve_ui_theme(s: &store::Settings) -> &'static str {
     match s.material_dark.as_str() {
         "dark" => "dark",
         "light" => "light",
+        // "auto": follow the OS. `window_theme_is_dark` reads the same signal the native
+        // backdrop uses, so text and surface can never disagree.
         _ => {
-            if s.theme == "dark" {
+            if window_theme_is_dark() {
                 "dark"
             } else {
                 "light"
             }
         }
     }
+}
+
+/// Whether the system is currently in its dark app theme (Windows `AppsUseLightTheme`).
+///
+/// `0` means dark. A missing value is treated as light, which matches a fresh Windows
+/// install and keeps the default bright.
+fn window_theme_is_dark() -> bool {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            ty: *mut u32,
+            data: *mut core::ffi::c_void,
+            data_size: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const ERROR_SUCCESS: i32 = 0;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let sub_key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = wide("AppsUseLightTheme");
+    let mut data: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut data as *mut u32 as *mut core::ffi::c_void,
+            &mut size,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return false;
+    }
+    data == 0
 }
 
 /// Appearance values the windows need to paint themselves. Kept separate from
@@ -1676,6 +1738,16 @@ pub fn run() {
                     return;
                 }
                 remember_panel_size(&app, window.label(), size.width, size.height, window.scale_factor().unwrap_or(1.0));
+            }
+            // The system switched between light and dark. When the material follows the system
+            // the text colours must switch with it, otherwise a window that is already open
+            // keeps black text on a backdrop that just turned dark.
+            tauri::WindowEvent::ThemeChanged(_) => {
+                let app = window.app_handle().clone();
+                if store::load().material_dark == "auto" {
+                    let theme = resolve_ui_theme(&store::load());
+                    let _ = app.emit_to(window.label(), "ui-theme", theme);
+                }
             }
             _ => {}
         })
