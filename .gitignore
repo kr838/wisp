@@ -10,6 +10,7 @@ src-tauri/SelectionHook.dll
 src-tauri/target/release/bundle/
 
 # ---- 调试与临时文件 ----
+.tmp-math/
 *.log
 err.txt
 out.txt

@@ -28,7 +28,22 @@ pub struct Panel {
     /// Incremented on every new request; a stream whose generation is stale is ignored, so a
     /// stopped turn cannot append its answer after a newer one started.
     generation: u64,
+    /// Generation of a turn the user stopped. Its partial answer is still on screen, so the
+    /// streaming task may commit it once (see `commit_partial`) instead of losing it.
+    stopped_generation: Option<u64>,
+    /// Shared with the in-flight HTTP task. Setting it makes the reader stop pulling from the
+    /// socket and drop the connection — without it, stopping only suppressed the *result* while
+    /// the request kept running and kept emitting chunks to the window.
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// Upper bound on the messages kept per panel.
+///
+/// Every follow-up resends the whole history, so an unbounded conversation grows the request
+/// without limit: a long session eventually hits the model's context limit (or the user's
+/// bill) with no way back. Old turns are dropped from the front; the system prompt and the
+/// selected text (the first user message) are always preserved.
+const MAX_HISTORY_MESSAGES: usize = 25;
 
 #[derive(Default)]
 pub struct Panels {
@@ -49,16 +64,27 @@ impl Panels {
 
     /// Start (or retry) the first turn. The conversation is reset to the initial messages so a
     /// retry cannot append the same question twice.
-    pub fn begin(&mut self, label: &str) -> Option<(u64, Vec<ChatMessage>)> {
+    ///
+    /// Returns None while a turn is already running: the UI is supposed to gate this, but an
+    /// overlapping turn would snapshot `turn_base` from a half-finished conversation and
+    /// produce two consecutive user messages.
+    pub fn begin(&mut self, label: &str) -> Option<Turn> {
         let p = self.map.get_mut(label)?;
+        if p.streaming {
+            return None;
+        }
         p.conversation = p.initial.clone();
         p.turn_base = p.initial.clone();
         Some(start_turn(p))
     }
 
-    /// Append a follow-up question and start streaming it.
-    pub fn ask(&mut self, label: &str, text: &str) -> Option<(u64, Vec<ChatMessage>)> {
+    /// Append a follow-up question and start streaming it. Refused while a turn is running.
+    pub fn ask(&mut self, label: &str, text: &str) -> Option<Turn> {
         let p = self.map.get_mut(label)?;
+        if p.streaming {
+            return None;
+        }
+        trim(p);
         p.turn_base = p.conversation.clone();
         p.conversation.push(ChatMessage::user(text));
         Some(start_turn(p))
@@ -72,7 +98,32 @@ impl Panels {
             return false;
         }
         p.streaming = false;
+        p.stopped_generation = None;
         p.conversation.push(ChatMessage::assistant(text));
+        trim(p);
+        true
+    }
+
+    /// Commit the partially received answer of a turn the user stopped.
+    ///
+    /// Stopping used to roll the history all the way back, so everything the model had already
+    /// produced was thrown away even though the user could see it in the window — and a
+    /// follow-up then referred to an answer the model no longer had. The partial text is kept
+    /// (it is real context), the unanswered question is not duplicated, and the flag only
+    /// applies to the generation that was actually stopped.
+    pub fn commit_partial(&mut self, label: &str, generation: u64, text: &str) -> bool {
+        let Some(p) = self.map.get_mut(label) else { return false };
+        if p.stopped_generation != Some(generation) {
+            return false;
+        }
+        p.stopped_generation = None;
+        if text.trim().is_empty() {
+            // Nothing arrived: keep the rollback `stop` performed, the question stays in history
+            // and no empty assistant message is introduced.
+            return false;
+        }
+        p.conversation.push(ChatMessage::assistant(text));
+        trim(p);
         true
     }
 
@@ -88,20 +139,33 @@ impl Panels {
         true
     }
 
-    /// Stop the in-flight turn. Its partial answer is discarded by the UI, so the history rolls
-    /// back to the state before the turn. The generation bump invalidates the HTTP response
-    /// when it finally arrives.
-    pub fn stop(&mut self, label: &str) {
+    /// Stop the in-flight turn: cancel the HTTP read and roll the history back to before the
+    /// turn. The generation bump covers the case where the response still arrives after the
+    /// cancellation.
+    ///
+    /// The rollback is provisional: `stream_panel` gets the error and calls `commit_partial`
+    /// with whatever text was received, so a visible partial answer is not silently lost from
+    /// the conversation the next follow-up is built from.
+    pub fn stop(&mut self, label: &str) -> bool {
         if let Some(p) = self.map.get_mut(label) {
             // A stray stop (double click, or a stop after the answer already arrived) must not
             // delete the answer that was just committed.
             if !p.streaming {
-                return;
+                return false;
             }
             p.streaming = false;
+            p.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             p.conversation = p.turn_base.clone();
+            p.stopped_generation = Some(p.generation);
             p.generation = p.generation.wrapping_add(1);
+            return true;
         }
+        false
+    }
+
+    /// The cancellation flag for the current turn, for the streaming task to poll.
+    pub fn cancel_token(&self, label: &str) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.map.get(label).map(|p| p.cancel.clone())
     }
 
     pub fn remove(&mut self, label: &str) {
@@ -121,9 +185,46 @@ impl Panels {
     }
 }
 
-/// Start a turn and return the generation it owns plus a snapshot of the messages.
-fn start_turn(p: &mut Panel) -> (u64, Vec<ChatMessage>) {
+/// A turn's identity plus the messages it started from.
+pub struct Turn {
+    pub generation: u64,
+    pub messages: Vec<ChatMessage>,
+    /// Cleared at the start of every turn; set by `stop` to abort the HTTP read.
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Start a turn: reset the cancellation flag, bump the generation and snapshot the messages.
+fn start_turn(p: &mut Panel) -> Turn {
     p.streaming = true;
     p.generation = p.generation.wrapping_add(1);
-    (p.generation, p.conversation.clone())
+    p.stopped_generation = None;
+    p.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    Turn {
+        generation: p.generation,
+        messages: p.conversation.clone(),
+        cancel: p.cancel.clone(),
+    }
+}
+
+/// Drop the oldest turns once the history exceeds `MAX_HISTORY_MESSAGES`.
+///
+/// The system prompt always survives (it defines the action), and the kept tail always starts
+/// with a `user` turn: a history beginning with an assistant message is rejected by some
+/// gateways, and a tail cut mid-pair would leave an answer whose question is gone. The very
+/// first user message (the selected text) is the one that eventually falls off when a
+/// conversation runs long — it is already represented by the assistant's first answer.
+fn trim(p: &mut Panel) {
+    if p.conversation.len() <= MAX_HISTORY_MESSAGES {
+        return;
+    }
+    let mut start = p.conversation.len() - (MAX_HISTORY_MESSAGES - 1);
+    if start > 1 && p.conversation[start].role != "user" {
+        start += 1;
+    }
+    if start >= p.conversation.len() {
+        return;
+    }
+    let tail = p.conversation.split_off(start);
+    p.conversation.truncate(1); // keep only the system prompt
+    p.conversation.extend(tail);
 }

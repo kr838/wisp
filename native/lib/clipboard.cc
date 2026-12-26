@@ -112,36 +112,40 @@ bool ReadClipboard(std::wstring &content, bool isClipboardOpened)
  */
 bool WriteClipboard(const std::wstring &content)
 {
+    // Writing an empty string used to call EmptyClipboard() and then fail to set anything —
+    // the user's clipboard was silently wiped. Callers treat an empty write as "nothing to
+    // copy", so refuse it without touching the clipboard at all.
+    if (content.empty())
+        return false;
+
     if (!OpenClipboard(nullptr))
         return false;
 
-    EmptyClipboard();
     bool success = false;
-
-    if (!content.empty())
+    size_t size = (content.size() + 1) * sizeof(wchar_t);
+    HANDLE hData = GlobalAlloc(GMEM_MOVEABLE, size);
+    if (hData)
     {
-        size_t size = (content.size() + 1) * sizeof(wchar_t);
-        HANDLE hData = GlobalAlloc(GMEM_MOVEABLE, size);
-        if (hData)
+        wchar_t *pText = static_cast<wchar_t *>(GlobalLock(hData));
+        if (pText)
         {
-            wchar_t *pText = static_cast<wchar_t *>(GlobalLock(hData));
-            if (pText)
+            memcpy(pText, content.c_str(), size);
+            GlobalUnlock(hData);
+            // Clear the previous contents only once the replacement is ready, and only after
+            // the allocation succeeded: a failed allocation must leave the clipboard intact.
+            EmptyClipboard();
+            if (SetClipboardData(CF_UNICODETEXT, hData) != nullptr)
             {
-                memcpy(pText, content.c_str(), size);
-                GlobalUnlock(hData);
-                if (SetClipboardData(CF_UNICODETEXT, hData) != nullptr)
-                {
-                    success = true;
-                }
-                else
-                {
-                    GlobalFree(hData);
-                }
+                success = true;
             }
             else
             {
                 GlobalFree(hData);
             }
+        }
+        else
+        {
+            GlobalFree(hData);
         }
     }
 

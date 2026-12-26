@@ -192,6 +192,7 @@ docs/              架构 / 开发过程 / 缺陷记录
 |---|---|---|
 | `selection-hook`（`native/core`、`native/lib`） | Windows 选词引擎 | MIT © 2025 0xfullex |
 | [marked](https://github.com/markedjs/marked)（`ui/action/marked.umd.js`，内置） | 结果窗口的 Markdown 渲染 | MIT |
+| [KaTeX](https://katex.org/)（`ui/action/katex/`，内置） | 结果窗口的数学公式渲染（含 20 个 woff2 字体） | MIT © 2013-2020 Khan Academy and other contributors |
 
 ## 许可
 
@@ -203,6 +204,7 @@ docs/              架构 / 开发过程 / 缺陷记录
 |---|---|
 | `native/core`、`native/lib`（selection-hook 原版代码） | MIT © 2025 0xfullex |
 | `ui/action/marked.umd.js`（marked） | MIT © 2011-2025 Christopher Jeffrey |
+| `ui/action/katex/`（KaTeX，含 `LICENSE`） | MIT © 2013-2020 Khan Academy and other contributors |
 
 ## 相关文档
 

@@ -63,19 +63,7 @@ pub fn resolve_level(provider: &Provider, action_level: Option<&str>, global_lev
 }
 
 pub fn supports_thinking(provider: &Provider) -> bool {
-    match provider.thinking.as_str() {
-        "off" => false,
-        "on" => true,
-        _ => {
-            let m = provider.model.to_lowercase();
-            [
-                "deepseek", "reasoner", "thinking", "qwen", "qwq", "glm", "kimi", "moonshot", "claude",
-                "gemini", "magistral", "gpt-oss", "o1", "o3", "o4",
-            ]
-            .iter()
-            .any(|k| m.contains(k))
-        }
-    }
+    crate::ai_body::supports_thinking(&provider.model, &provider.thinking)
 }
 
 /// Build the request headers for a provider.
@@ -85,30 +73,54 @@ pub fn supports_thinking(provider: &Provider) -> bool {
 ///     `MissingSessionID`); Cherry Studio fills it from the conversation id, and a stable
 ///     per-install value serves the same purpose here.
 ///   - A descriptive User-Agent is requested by OpenCode and is good practice generally.
-/// Any user-supplied headers win over the defaults.
+///
+/// User-supplied headers REPLACE the defaults, case-insensitively. `RequestBuilder::header`
+/// appends, so a user who configured their own `Authorization` (a non-Bearer gateway) used to
+/// send two competing values and be rejected — the override silently did not work.
 fn apply_headers(mut req: reqwest::RequestBuilder, provider: &Provider) -> reqwest::RequestBuilder {
-    req = req.header("User-Agent", concat!("Wisp/", env!("CARGO_PKG_VERSION")));
-    if !provider.api_key.trim().is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", provider.api_key.trim()));
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(concat!("Wisp/", env!("CARGO_PKG_VERSION"))) {
+        headers.insert(reqwest::header::USER_AGENT, value);
+    }
+    let key = provider.api_key.trim();
+    if !key.is_empty() {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
     }
 
     let mut has_session = false;
     for h in &provider.headers {
-        if h.name.trim().is_empty() {
+        let name = h.name.trim();
+        if name.is_empty() {
             continue;
         }
-        if h.name.eq_ignore_ascii_case("x-opencode-session") {
+        let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
+            // An invalid header name used to be passed straight to reqwest, which turned the
+            // whole request into a builder error the user saw as a generic failure.
+            crate::dlogf!("[ai] ignoring invalid header name {:?}", h.name);
+            continue;
+        };
+        if name == reqwest::header::HeaderName::from_static("x-opencode-session") {
             has_session = true;
         }
-        req = req.header(h.name.trim(), h.value.clone());
+        let Ok(value) = reqwest::header::HeaderValue::from_str(&h.value) else {
+            crate::dlogf!("[ai] ignoring header {:?} with a non-ASCII/invalid value", h.name);
+            continue;
+        };
+        // `insert` replaces any default with the same name, so user values win.
+        headers.insert(name, value);
     }
 
     // Auto-fill the OpenCode session header when the endpoint is OpenCode and the user has
     // not supplied their own.
     if !has_session && provider.api_base.to_lowercase().contains("opencode.ai") {
         let sid = crate::store::load().session_id;
-        req = req.header("x-opencode-session", sid);
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&sid) {
+            headers.insert(reqwest::header::HeaderName::from_static("x-opencode-session"), value);
+        }
     }
+    req = req.headers(headers);
     req
 }
 
@@ -119,19 +131,21 @@ fn apply_headers(mut req: reqwest::RequestBuilder, provider: &Provider) -> reqwe
 /// state machine can be tested without this module's HTTP client.
 pub use crate::chat::ChatMessage;
 
-/// Build the request body, adding provider-specific thinking parameters only when
-/// the level is meaningful (so plain "auto" stays a vanilla OpenAI call).
+/// Build the full request body: the caller's messages plus the thinking parameters decided by
+/// `ai_body::build_request_body` (which owns those rules and is unit-tested separately).
 pub fn build_body(provider: &Provider, messages: &[ChatMessage], level: &str, stream: bool) -> Value {
-    let msgs: Vec<Value> = messages
-        .iter()
-        .map(|m| json!({ "role": m.role, "content": m.content }))
-        .collect();
-
-    let mut body = json!({
-        "model": provider.model,
-        "messages": msgs,
-        "stream": stream
-    });
+    let mut body = crate::ai_body::build_request_body(
+        &provider.model,
+        &provider.thinking,
+        level,
+        stream,
+    );
+    body["messages"] = json!(
+        messages
+            .iter()
+            .map(|m| json!({ "role": m.role, "content": m.content }))
+            .collect::<Vec<_>>()
+    );
     if let Some(t) = provider.temperature {
         if !t.is_nan() {
             body["temperature"] = json!(t);
@@ -142,40 +156,15 @@ pub fn build_body(provider: &Provider, messages: &[ChatMessage], level: &str, st
             body["max_tokens"] = json!(m);
         }
     }
-
-    if level.is_empty() || level == "auto" {
-        return body;
-    }
-    let model = provider.model.to_lowercase();
-    let disabled = level == "off";
-
-    if model.contains("claude") || model.contains("anthropic") {
-        body["thinking"] = if disabled {
-            json!({ "type": "disabled" })
-        } else {
-            json!({ "type": "enabled", "budget_tokens": if level == "high" { 4096 } else if level == "low" { 1024 } else { 2048 } })
-        };
-    } else if model.contains("gemini") {
-        body["extra_body"] = json!({
-            "google": { "thinking_config": { "thinking_budget": if disabled { 0 } else if level == "high" { 8192 } else { 2048 } } }
-        });
-    } else {
-        // `reasoning_effort` only accepts none/low/medium/high; send `none` to disable and
-        // nothing else when the gateway might reject unknown levels.
-        body["reasoning_effort"] = json!(if disabled { "none" } else { level });
-        if model.contains("qwen") || model.contains("qwq") {
-            body["enable_thinking"] = json!(!disabled);
-        }
-        if model.contains("deepseek") {
-            body["thinking"] = json!(if disabled { json!({"type":"disabled"}) } else { json!({"type":"enabled"}) });
-        }
-    }
     body
 }
 
 pub struct StreamResult {
     pub text: String,
     pub reasoning: String,
+    /// The provider stopped at the token limit. The answer on screen is incomplete, which the
+    /// UI has to say out loud — a silently truncated reply reads like a finished one.
+    pub truncated: bool,
 }
 
 fn extract_delta(v: &Value) -> String {
@@ -209,17 +198,50 @@ fn extract_reasoning(v: &Value) -> String {
             return s.to_string();
         }
     }
+    // OpenRouter (and gateways that mirror it) send reasoning as a structured array instead of
+    // a plain string. Without this the thinking fold stayed empty for those providers even
+    // though the model was reasoning.
+    if let Some(arr) = d.get("reasoning_details").and_then(|x| x.as_array()) {
+        let joined = arr
+            .iter()
+            .filter_map(|p| {
+                p.get("text")
+                    .or_else(|| p.get("thinking"))
+                    .or_else(|| p.get("summary"))
+                    .and_then(|t| t.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        if !joined.is_empty() {
+            return joined;
+        }
+    }
     if let Some(arr) = d.get("content").and_then(|c| c.as_array()) {
         return arr
             .iter()
             .filter(|p| {
                 matches!(p.get("type").and_then(|t| t.as_str()), Some("thinking") | Some("reasoning"))
             })
-            .filter_map(|p| p.get("thinking").and_then(|t| t.as_str()))
+            .filter_map(|p| {
+                p.get("thinking")
+                    .or_else(|| p.get("text"))
+                    .and_then(|t| t.as_str())
+            })
             .collect::<Vec<_>>()
             .join("");
     }
     String::new()
+}
+
+/// Why the model stopped generating, when the provider says so.
+///
+/// `"length"` means the answer was cut off by the token limit. The UI showed a truncated
+/// answer as if it were complete, which is exactly the case a user cannot notice.
+fn finish_reason(v: &Value) -> Option<&str> {
+    v.get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(|r| r.as_str())
 }
 
 /// Incremental SSE line splitter and small text helpers.
@@ -228,14 +250,34 @@ fn extract_reasoning(v: &Value) -> String {
 /// (see `tests/sse.rs`).
 pub use crate::sse::{truncate_chars, SseBuffer};
 
-/// Parse one SSE `data:` payload, returning (answer text, reasoning text).
-fn parse_sse_data(data: &str) -> Result<(String, String), String> {
+/// What one parsed SSE payload contributes.
+#[derive(Debug)]
+enum SseEvent {
+    /// Nothing to add (keep-alive, empty line).
+    Empty,
+    /// Final marker — the stream must stop reading.
+    Done,
+    Delta {
+        text: String,
+        reasoning: String,
+        /// `"length"` when the provider cut the answer off at the token limit.
+        truncated: bool,
+    },
+}
+
+/// Parse one SSE `data:` payload.
+fn parse_sse_data(data: &str) -> Result<SseEvent, String> {
     let data = data.trim();
-    if data.is_empty() || data == "[DONE]" {
-        return Ok((String::new(), String::new()));
+    if data.is_empty() {
+        return Ok(SseEvent::Empty);
+    }
+    if data == "[DONE]" {
+        return Ok(SseEvent::Done);
     }
     let Ok(v) = serde_json::from_str::<Value>(data) else {
-        return Ok((String::new(), String::new()));
+        // A truncated or non-JSON payload. Ignoring it silently used to be indistinguishable
+        // from "the answer ended here", so a cut-off reply was committed as complete.
+        return Err(format!("无法解析的流数据：{}", truncate_chars(data, 120)));
     };
     if let Some(err) = v.get("error") {
         let msg = err
@@ -245,14 +287,66 @@ fn parse_sse_data(data: &str) -> Result<(String, String), String> {
             .unwrap_or("模型返回错误");
         return Err(msg.to_string());
     }
-    Ok((extract_delta(&v), extract_reasoning(&v)))
+    Ok(SseEvent::Delta {
+        text: extract_delta(&v),
+        reasoning: extract_reasoning(&v),
+        truncated: finish_reason(&v) == Some("length"),
+    })
+}
+
+/// Shared HTTP client.
+///
+/// `Client::new()` has NO timeouts at all: a gateway that accepts the connection and then
+/// stalls left `stream.next()` pending forever, so the panel sat on "正在生成…" with no way
+/// out. Connect and read timeouts bound that without capping total generation time (a long
+/// answer is many reads, each of which arrives promptly).
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("初始化网络客户端失败: {e}"))
+}
+
+/// Extract the answer from a NON-stream response body.
+///
+/// Some gateways ignore `stream: true` and answer with a single JSON object. The stream parser
+/// finds no `data:` line in that case, produced an empty answer, and the UI said 「模型没有返回
+/// 内容」 while the body actually contained a perfectly good reply (or an informative error).
+fn extract_non_stream(text: &str) -> Result<StreamResult, String> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return Err(format!("服务端未返回流式数据：{}", truncate_chars(text, 300)));
+    };
+    if let Some(err) = v.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .or_else(|| err.as_str())
+            .unwrap_or("模型返回错误");
+        return Err(msg.to_string());
+    }
+    let body = extract_delta(&v);
+    if body.is_empty() {
+        return Err(format!("模型没有返回内容：{}", truncate_chars(text, 300)));
+    }
+    Ok(StreamResult {
+        text: body,
+        reasoning: extract_reasoning(&v),
+        truncated: finish_reason(&v) == Some("length"),
+    })
 }
 
 /// Stream a completion. `on_chunk` receives answer text, `on_reasoning` thinking text.
+///
+/// `cancel` is polled around every read: when the user presses 停止 the flag flips and this
+/// task returns immediately, dropping the response body and closing the connection. Without
+/// it, stopping only suppressed the result — the request kept downloading and kept emitting
+/// chunks, so the "stopped" answer visibly grew on screen.
 pub async fn chat_stream<F, R>(
     provider: &Provider,
     messages: &[ChatMessage],
     level: &str,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     mut on_chunk: F,
     mut on_reasoning: R,
 ) -> Result<StreamResult, String>
@@ -260,7 +354,13 @@ where
     F: FnMut(&str),
     R: FnMut(&str),
 {
-    if provider.model.is_empty() {
+    let is_cancelled = || {
+        cancel
+            .as_ref()
+            .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+    };
+    if provider.model.trim().is_empty() {
         return Err("未配置模型".into());
     }
     if provider.api_base.trim().is_empty() {
@@ -269,9 +369,9 @@ where
     let url = endpoint(&provider.api_base);
     let body = build_body(provider, messages, level, true);
 
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let req = apply_headers(client.post(&url).json(&body), provider);
-    let res = req.send().await.map_err(|e| format!("请求失败: {e}"))?;
+    let res = req.send().await.map_err(|e| describe_send_error(&e))?;
     if !res.status().is_success() {
         let status = res.status();
         let detail = res.text().await.unwrap_or_default();
@@ -279,46 +379,137 @@ where
         return Err(format!("HTTP {status}: {detail}"));
     }
 
-    let mut stream = res.bytes_stream();
-    let mut sse = SseBuffer::default();
+    // A gateway that ignored `stream: true` answers with ordinary JSON. Detect it from the
+    // content type and from the body itself (some proxies mislabel it).
+    let is_sse = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+
     let mut out = StreamResult {
         text: String::new(),
         reasoning: String::new(),
+        truncated: false,
     };
 
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("流读取失败: {e}"))?;
-        for line in sse.push(&bytes) {
-            let Some(data) = line.strip_prefix("data:") else { continue };
-            let (delta, reasoning) = parse_sse_data(data)?;
-            if !reasoning.is_empty() {
-                out.reasoning.push_str(&reasoning);
-                on_reasoning(&reasoning);
+    if !is_sse {
+        // A gateway that ignores `stream: true` answers with one JSON body. It has to honour the
+        // cancel flag too: without this a stop during a slow non-streaming reply still delivered
+        // the whole answer into a window the user had already cancelled, and the caller dropped
+        // it silently (generation had moved on), so the text was lost from the history as well.
+        let text = res.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
+        let parsed = extract_non_stream(&text)?;
+        if is_cancelled() {
+            return Ok(StreamResult {
+                text: String::new(),
+                reasoning: parsed.reasoning,
+                truncated: false,
+            });
+        }
+        if !parsed.reasoning.is_empty() {
+            on_reasoning(&parsed.reasoning);
+        }
+        on_chunk(&parsed.text);
+        return Ok(parsed);
+    }
+
+    let mut stream = res.bytes_stream();
+    let mut sse = SseBuffer::default();
+    // Handle one `data:` line. Returns Ok(true) when the stream says it is finished.
+    let mut handle_line = |line: String, out: &mut StreamResult| -> Result<bool, String> {
+        let Some(data) = line.strip_prefix("data:") else { return Ok(false) };
+        match parse_sse_data(data)? {
+            // Stop reading as soon as the server says it is finished. Previously `[DONE]`
+            // was merely skipped, so a gateway that keeps the connection alive after it
+            // meant `action-done` never fired and the turn hung forever.
+            SseEvent::Done => Ok(true),
+            SseEvent::Empty => Ok(false),
+            SseEvent::Delta { text, reasoning, truncated } => {
+                if is_cancelled() {
+                    return Err("已停止".into());
+                }
+                if truncated {
+                    out.truncated = true;
+                }
+                if !reasoning.is_empty() {
+                    out.reasoning.push_str(&reasoning);
+                    on_reasoning(&reasoning);
+                }
+                if !text.is_empty() {
+                    out.text.push_str(&text);
+                    on_chunk(&text);
+                }
+                Ok(false)
             }
-            if !delta.is_empty() {
-                out.text.push_str(&delta);
-                on_chunk(&delta);
+        }
+    };
+    loop {
+        if is_cancelled() {
+            // Dropping `stream` here closes the connection.
+            return Err("已停止".into());
+        }
+        // Race the next read against a short cancellation poll so 停止 takes effect even while
+        // the server is silent (a plain `stream.next().await` would wait for the read timeout).
+        let tick = tokio::time::sleep(std::time::Duration::from_millis(120));
+        tokio::pin!(tick);
+        let next = tokio::select! {
+            biased;
+            _ = tick => continue,
+            item = stream.next() => item,
+        };
+        let Some(chunk) = next else { break };
+        let bytes = chunk.map_err(|e| format!("流读取失败: {e}"))?;
+        // Only complete lines come back here. Calling `finish()` on every chunk used to flush
+        // a half-received line as if it were whole, so any response whose JSON was split
+        // across two network reads failed with 「无法解析的流数据」.
+        for line in sse.push(&bytes) {
+            if handle_line(line, &mut out)? {
+                return finish_stream(out);
             }
         }
     }
-    if let Some(line) = sse.finish() {
-        if let Some(data) = line.strip_prefix("data:") {
-            let (delta, reasoning) = parse_sse_data(data)?;
-            if !reasoning.is_empty() {
-                out.reasoning.push_str(&reasoning);
-                on_reasoning(&reasoning);
-            }
-            if !delta.is_empty() {
-                out.text.push_str(&delta);
-                on_chunk(&delta);
-            }
+    // End of stream: flush a final line that arrived without a trailing newline.
+    if let Some(last) = sse.finish() {
+        if handle_line(last, &mut out)? {
+            return finish_stream(out);
         }
+    }
+    finish_stream(out)
+}
+
+/// Final validation shared by both exit paths of the read loop.
+fn finish_stream(out: StreamResult) -> Result<StreamResult, String> {
+    if out.text.trim().is_empty() && out.reasoning.trim().is_empty() {
+        return Err("模型没有返回内容".into());
     }
     Ok(out)
 }
 
+/// Turn a reqwest send error into something a user can act on.
+fn describe_send_error(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        return format!("请求超时：{}", truncate_chars(&e.to_string(), 160));
+    }
+    if e.is_connect() {
+        return format!("无法连接（检查地址/代理/网络）：{}", truncate_chars(&e.to_string(), 160));
+    }
+    format!("请求失败: {e}")
+}
+
 /// One tiny non-streaming request to validate connectivity.
+///
+/// Uses the same client configuration and the same validation as `chat_stream`, so a provider
+/// that passes this test really can serve requests. It also gets a total timeout: without one
+/// the 测试 button stayed disabled forever on a stalled gateway.
 pub async fn test_provider(provider: &Provider) -> (bool, String) {
+    if provider.api_base.trim().is_empty() {
+        return (false, "API 地址为空".into());
+    }
+    if provider.model.trim().is_empty() {
+        return (false, "模型名称为空".into());
+    }
     let url = endpoint(&provider.api_base);
     let body = build_body(
         provider,
@@ -326,7 +517,13 @@ pub async fn test_provider(provider: &Provider) -> (bool, String) {
         "off",
         false,
     );
-    let client = reqwest::Client::new();
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(45))
+        .build()
+    else {
+        return (false, "初始化网络客户端失败".into());
+    };
     let req = apply_headers(client.post(&url).json(&body), provider);
     match req.send().await {
         Ok(res) => {

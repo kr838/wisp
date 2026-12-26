@@ -106,6 +106,8 @@ struct Api {
     request_selection: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
     write_clipboard: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
     last_error: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    worker_health: unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int, *mut c_int),
+    reinstall_hooks: unsafe extern "C" fn(*mut c_void) -> c_int,
 }
 
 // The function pointers are immutable after `OnceLock` initialisation and the DLL stays
@@ -187,6 +189,11 @@ fn load_api() -> Result<Api, String> {
                 unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int
             ),
             last_error: sym!("sh_last_error", unsafe extern "C" fn(*mut c_void) -> *const c_char),
+            worker_health: sym!(
+                "sh_worker_health",
+                unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int, *mut c_int)
+            ),
+            reinstall_hooks: sym!("sh_reinstall_hooks", unsafe extern "C" fn(*mut c_void) -> c_int),
         });
     }
     Err(last_err)
@@ -328,6 +335,17 @@ pub fn apply_config(cfg: &HookConfig) {
         (api.set_clipboard_enabled)(h, if cfg.clipboard_fallback.unwrap_or(true) { 1 } else { 0 });
     }
 
+    // An EMPTY whitelist means "no application is allowed", i.e. selection silently stops working
+    // everywhere. That is never what the user meant: it happens the moment the mode is switched
+    // to 白名单, before any program name has been typed. Treat it as "no filter" instead, so
+    // flipping the mode cannot brick the feature.
+    if mode == 1 && ctrls.is_empty() {
+        crate::dlogf!("[selection] whitelist is empty; ignoring it rather than blocking every app");
+        unsafe { (api.set_global_filter)(h, 0, std::ptr::null(), 0) };
+        apply_fine_tuned(api, h);
+        return;
+    }
+
     // Predefined blacklist for the "selected" trigger mode (mirrors Cherry Studio). In Ctrl
     // mode there are no automatic gestures, so no filter is applied — the user's explicit
     // request must always be honoured.
@@ -345,6 +363,14 @@ pub fn apply_config(cfg: &HookConfig) {
         unsafe { (api.set_global_filter)(h, mode, ptrs.as_ptr(), ptrs.len() as c_int) };
     }
 
+    apply_fine_tuned(api, h);
+}
+
+/// Programs whose built-in text retrieval needs the fallback path.
+///
+/// Shared by both exits of `apply_config` so the fine-tuned list can never be skipped just because
+/// the whitelist was empty.
+fn apply_fine_tuned(api: &Api, h: *mut c_void) {
     unsafe {
         let ftl = ["acrobat.exe", "wps.exe", "cajviewer.exe"];
         let ftl_c: Vec<std::ffi::CString> = ftl.iter().filter_map(|s| std::ffi::CString::new(*s).ok()).collect();
@@ -402,8 +428,16 @@ pub fn start(cfg: &HookConfig) -> Result<(), String> {
     }
     let ok = unsafe { (api.start)(h, on_selection, on_mouse, on_key, std::ptr::null_mut()) };
     if ok == 0 {
-        let e = unsafe { CStr::from_ptr((api.last_error)(h)) }.to_string_lossy().into_owned();
-        return Err(format!("选词引擎启动失败: {e}"));
+        // `sh_last_error` may return a null pointer for an invalid handle, and
+        // `CStr::from_ptr(null)` is undefined behaviour.
+        let ptr = unsafe { (api.last_error)(h) };
+        let detail = if ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+        };
+        let detail = if detail.is_empty() { "未知原因".to_string() } else { detail };
+        return Err(format!("选词引擎启动失败: {detail}"));
     }
     apply_config(cfg);
     Ok(())
@@ -444,6 +478,43 @@ pub fn is_running() -> bool {
     let Ok(api) = api() else { return false };
     let running = unsafe { (api.is_running)(h) } != 0;
     running
+}
+
+/// Retrieval-worker health, for diagnostics.
+///
+/// `is_running()` cannot distinguish a healthy engine from one that only looks healthy: it stays
+/// true after Windows silently removes the hook, and it also stayed true while every retrieval
+/// was being dropped because the worker was wedged on a single provider call. These counters
+/// expose both.
+#[derive(Default, Clone, serde::Serialize)]
+pub struct WorkerHealth {
+    /// A retrieval is in flight right now.
+    pub busy: bool,
+    /// The watchdog declared the in-flight retrieval hung and reopened the gate.
+    pub timed_out: bool,
+    /// How many times the worker thread had to be respawned.
+    pub recovered: i32,
+}
+
+pub fn worker_health() -> WorkerHealth {
+    let h = HOOK.load(Ordering::SeqCst);
+    let Ok(api) = api() else { return WorkerHealth::default() };
+    let (mut busy, mut timed_out, mut recovered) = (0, 0, 0);
+    if h.is_null() {
+        return WorkerHealth::default();
+    }
+    unsafe { (api.worker_health)(h, &mut busy, &mut timed_out, &mut recovered) };
+    WorkerHealth { busy: busy != 0, timed_out: timed_out != 0, recovered }
+}
+
+/// Ask the engine to reinstall its hooks without restarting the app.
+pub fn reinstall_hooks() -> bool {
+    let h = HOOK.load(Ordering::SeqCst);
+    let Ok(api) = api() else { return false };
+    if h.is_null() {
+        return false;
+    }
+    unsafe { (api.reinstall_hooks)(h) != 0 }
 }
 
 /// Queue an asynchronous read of the current selection.

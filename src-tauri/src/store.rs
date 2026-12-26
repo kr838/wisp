@@ -43,6 +43,32 @@ pub fn is_local_action(id: &str) -> bool {
     id == LOCAL_COPY || id == LOCAL_SEARCH
 }
 
+/// The default definition of a local action, used to restore one that went missing.
+fn local_action(id: &str) -> Option<Action> {
+    default_actions().into_iter().find(|a| a.id == id)
+}
+
+/// Make sure both local actions exist, restoring either one that is missing.
+///
+/// `is_local_action` identifies them by a fixed id, and 添加动作 can only create ordinary prompt
+/// actions — so a deleted local action could never be recreated, which made 复制/搜索 a
+/// permanently lost feature. They are now non-deletable: the settings editor hides 删除 for them
+/// and this is the backend half of the same rule. It also repairs a settings file written by an
+/// older build that still allowed deleting them (they come back disabled, i.e. still opt-in).
+fn ensure_local_actions(s: &mut Settings) -> bool {
+    let mut changed = false;
+    for id in [LOCAL_COPY, LOCAL_SEARCH] {
+        if s.actions.iter().any(|a| a.id == id) {
+            continue;
+        }
+        if let Some(a) = local_action(id) {
+            s.actions.push(a);
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn default_true() -> bool {
     true
 }
@@ -108,9 +134,6 @@ pub struct Settings {
     pub filter_list: Vec<String>,
     #[serde(default = "default_light")]
     pub theme: String,
-    /// Icon-only toolbar (no text labels), mirroring Cherry Studio's compact mode.
-    #[serde(default)]
-    pub compact: bool,
     /// Window backdrop material: "mica" | "mica_alt" | "acrylic" | "none".
     #[serde(default = "default_material")]
     pub material: String,
@@ -169,7 +192,10 @@ fn default_search_url() -> String {
 ///   1 -> 2: turn the optional built-ins off, so the toolbar shows only opt-in actions.
 ///   2 -> 3: fold the built-in prompts into each action's `prompt`, so the action editor
 ///           has a single prompt field and no action-type selector.
-pub const CURRENT_SCHEMA: u32 = 3;
+///   3 -> 4: restore 复制/搜索 for installs that deleted them. They are identified by a fixed
+///           id and 添加动作 cannot recreate them, so deleting one lost the feature for good.
+///           They are now non-deletable, and this brings back anything already lost.
+pub const CURRENT_SCHEMA: u32 = 4;
 
 /// Short random identifier, used for the session id.
 pub fn random_id() -> String {
@@ -190,7 +216,6 @@ impl Default for Settings {
             filter_mode: default_default(),
             filter_list: vec![],
             theme: default_light(),
-            compact: false,
             material: default_material(),
             glass_opacity: default_glass_opacity(),
             material_dark: default_material_dark(),
@@ -247,6 +272,19 @@ fn default_actions() -> Vec<Action> {
 
 static STORE: Mutex<Option<Settings>> = Mutex::new(None);
 
+/// Where an unreadable settings file was moved, when one was found while loading.
+///
+/// Kept outside `Settings` on purpose: it is not a preference, it must not be written back to the
+/// file, and it only means anything for the life of this process. The settings window shows it as
+/// a one-time notice — before this, a corrupt file silently reset every provider and API key and
+/// the user had no way to learn that had happened, let alone where the old file went.
+static CORRUPT_BACKUP: Mutex<Option<String>> = Mutex::new(None);
+
+/// The path an unreadable settings file was moved to, if that happened this run.
+pub fn corrupt_backup() -> Option<String> {
+    CORRUPT_BACKUP.lock().ok().and_then(|g| g.clone())
+}
+
 pub fn path() -> PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
     PathBuf::from(base).join("wisp").join("settings.json")
@@ -254,21 +292,52 @@ pub fn path() -> PathBuf {
 
 pub fn load() -> Settings {
     let mut guard = STORE.lock().unwrap();
+    load_locked(&mut guard)
+}
+
+/// Load while the caller already owns `STORE`.
+///
+/// `merge` needs read-modify-write under one lock: `load()` then `save()` is two critical
+/// sections, so two saves arriving together (the settings window auto-saves while the tray
+/// toggles 启用) could each read the same snapshot and the later write would drop the other
+/// patch. `std::sync::Mutex` is not reentrant, hence this split.
+fn load_locked(guard: &mut Option<Settings>) -> Settings {
     if let Some(s) = guard.as_ref() {
         return s.clone();
     }
 
     let raw = std::fs::read_to_string(path()).ok();
+    // A UTF-8 BOM makes serde_json fail at the first byte. Notepad saves as "UTF-8 with BOM"
+    // by default, so simply opening and re-saving the settings file (whose path the About page
+    // shows) used to make the whole configuration look corrupt.
+    let raw = raw.map(|s| s.trim_start_matches('\u{feff}').to_string());
     let mut broken = false;
     let mut s = match raw.as_deref().map(serde_json::from_str::<Settings>) {
         Some(Ok(s)) => s,
         Some(Err(e)) => {
-            // Never let a malformed file silently wipe the user's setup: keep a copy of
-            // whatever was there, start from defaults, and tell the log.
             crate::dlogf!("[store] settings parse failed ({e}); file kept as .corrupt");
+            // Only discard the original once the copy really exists. If the rename fails
+            // (file held open by an indexer or antivirus), starting from defaults and then
+            // writing them would destroy the user's only copy.
             let backup = path().with_extension(format!("json.corrupt-{}", timestamp()));
-            let _ = std::fs::rename(path(), backup);
-            broken = true;
+            match std::fs::rename(path(), &backup) {
+                Ok(()) => {
+                    broken = true;
+                    // Remember where it went so the settings window can say so. Without this the
+                    // user's whole configuration vanished with no explanation and no pointer to
+                    // the backup that was sitting right next to it.
+                    if let Ok(mut slot) = CORRUPT_BACKUP.lock() {
+                        *slot = Some(backup.to_string_lossy().to_string());
+                    }
+                    crate::dlogf!("[store] unreadable settings moved to {}", backup.display());
+                }
+                Err(rename_err) => {
+                    crate::dlogf!(
+                        "[store] could not move the unreadable settings aside ({rename_err}); \
+                         keeping the file untouched and using defaults in memory only"
+                    );
+                }
+            }
             Settings::default()
         }
         None => Settings::default(),
@@ -277,11 +346,18 @@ pub fn load() -> Settings {
     let mut changed = broken;
 
     // v0 -> v1: ensure the optional built-ins exist so they appear in 设置 → 动作.
-    for extra in default_actions() {
-        if (extra.id == "search" || extra.id == "copy") && !s.actions.iter().any(|a| a.id == extra.id) {
-            s.actions.push(extra);
-            changed = true;
+    //
+    // Gated on the schema version: without the gate this ran on every launch, so a user who
+    // deleted 复制 or 搜索 found them resurrected (disabled, at the end of the list) every
+    // time the app started. The UI allows deleting any action, so the delete must stick.
+    if s.schema_version < 1 {
+        for extra in default_actions() {
+            if (extra.id == "search" || extra.id == "copy") && !s.actions.iter().any(|a| a.id == extra.id) {
+                s.actions.push(extra);
+            }
         }
+        s.schema_version = 1;
+        changed = true;
     }
 
     // v1 -> v2: copy and search become strictly opt-in. They used to be on by default, so
@@ -302,18 +378,31 @@ pub fn load() -> Settings {
     // existing install must have its preset text baked in once. Their ids are the old builtin
     // markers (`translate`, `summarize`, …), which is what makes this migration idempotent and
     // independent of the removed field.
-    if s.schema_version < CURRENT_SCHEMA {
+    if s.schema_version < 3 {
         for a in s.actions.iter_mut() {
             if !is_local_action(&a.id) && a.prompt.trim().is_empty() {
                 a.prompt = crate::ai::builtin_prompt(&a.id).to_string();
             }
+        }
+        s.schema_version = 3;
+        changed = true;
+    }
+
+    // v3 -> v4: 复制/搜索 are no longer deletable, so restore any that a previous build let the
+    // user delete. Restored entries keep the disabled flag from `default_actions`, so they stay
+    // opt-in and the toolbar does not change visually until the user enables them.
+    if s.schema_version < CURRENT_SCHEMA {
+        if ensure_local_actions(&mut s) {
+            crate::dlogf!("[store] restored a deleted local action (copy/search)");
         }
         s.schema_version = CURRENT_SCHEMA;
         changed = true;
     }
 
     if changed {
-        write_to_disk(&s);
+        if let Err(e) = write_to_disk(&s) {
+            crate::dlogf!("[store] could not persist migrations: {e}");
+        }
     }
 
     *guard = Some(s.clone());
@@ -325,10 +414,20 @@ fn timestamp() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Replace the whole settings file. The patch path (`merge`) is what commands use; this exists
+/// for a future caller that writes a complete `Settings` without reading first.
+#[allow(dead_code)]
 pub fn save(s: &Settings) {
     let mut guard = STORE.lock().unwrap();
+    save_locked(&mut guard, s);
+}
+
+/// Persist while the caller already owns `STORE` (see `load_locked`).
+fn save_locked(guard: &mut Option<Settings>, s: &Settings) {
     *guard = Some(s.clone());
-    write_to_disk(s);
+    if let Err(e) = write_to_disk(s) {
+        crate::dlogf!("[store] write failed: {e}");
+    }
 }
 
 /// Serialize to the settings file WITHOUT taking the store lock.
@@ -336,18 +435,49 @@ pub fn save(s: &Settings) {
 /// Split out from `save` so callers that already hold the lock (notably `load`, which may
 /// migrate the file) can persist without re-locking: `std::sync::Mutex` is not reentrant,
 /// and calling `save` from inside `load` deadlocked the whole app on first read.
-fn write_to_disk(s: &Settings) {
-    if let Some(parent) = path().parent() {
-        let _ = std::fs::create_dir_all(parent);
+///
+/// The write is atomic: a temporary file in the same directory is written, flushed and then
+/// renamed over the target. A plain `fs::write` truncates first, so a crash, a full disk or an
+/// antivirus lock during the write left a truncated file — which the next launch treated as
+/// corrupt, reset to defaults and moved aside, losing every provider and API key.
+fn write_to_disk(s: &Settings) -> std::io::Result<()> {
+    let target = path();
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-    if let Ok(text) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(path(), text);
+    let text = serde_json::to_string_pretty(s)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    // Same directory, so the rename stays on one volume (a cross-volume rename is a copy).
+    let tmp = target.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        // Flush to disk before the rename: without it the rename can land while the contents
+        // are still in the OS cache, which is exactly the crash window this is guarding.
+        f.sync_all()?;
+    }
+    // On Windows `rename` maps to MoveFileEx(..., MOVEFILE_REPLACE_EXISTING).
+    match std::fs::rename(&tmp, &target) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
     }
 }
 
 /// Merge a partial JSON patch into the current settings (shallow per top-level key).
+///
+/// The whole read-modify-write runs under one lock. Doing `load()` then `save()` left a
+/// window in which a second writer (the settings window auto-saves on a 400ms debounce while
+/// the tray item toggles `enabled`) could read the same snapshot, so whichever write landed
+/// last silently discarded the other patch — a lost edit that looked like "my change did not
+/// stick".
 pub fn merge(patch: &Value) -> Settings {
-    let mut cur = serde_json::to_value(load()).unwrap_or(json!({}));
+    let mut guard = STORE.lock().unwrap();
+    let mut cur = serde_json::to_value(load_locked(&mut guard)).unwrap_or(json!({}));
     if let (Some(cur_map), Some(patch_map)) = (cur.as_object_mut(), patch.as_object()) {
         for (k, v) in patch_map {
             cur_map.insert(k.clone(), v.clone());
@@ -357,19 +487,24 @@ pub fn merge(patch: &Value) -> Settings {
     // silently wipe every provider and action, which looks exactly like "saving does not
     // work". On failure keep the previous settings and leave the file untouched.
     match serde_json::from_value::<Settings>(cur) {
-        Ok(next) => {
-            save(&next);
+        Ok(mut next) => {
+            // Backend half of "本地动作不可删除": any patch that omits 复制/搜索 gets them back.
+            // The settings editor hides 删除 for them, but a stale renderer, a hand-edited file
+            // or a future UI regression must not be able to lose the feature either.
+            ensure_local_actions(&mut next);
+            save_locked(&mut guard, &next);
             next
         }
         Err(e) => {
             crate::dlogf!("[store] rejected settings patch ({e}); keeping previous settings");
-            load()
+            load_locked(&mut guard)
         }
     }
 }
 
 pub fn reset() -> Settings {
+    let mut guard = STORE.lock().unwrap();
     let s = Settings::default();
-    save(&s);
+    save_locked(&mut guard, &s);
     s
 }

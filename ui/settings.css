@@ -1,6 +1,26 @@
 :root {
   --bg:#f7f7f8; --panel:#ffffff; --fg:#18181b; --muted:#6b7280; --border:rgba(0,0,0,.08);
   --accent:#3b6fe0; --accent-fg:#ffffff; --hover:rgba(24,24,27,.05); --danger:#dc2626; --ok:#16a34a;
+  --scroll-thumb: rgba(24, 24, 27, 0.20);
+  --scroll-thumb-hover: rgba(24, 24, 27, 0.34);
+  --toast-bg:#1b1f2a;
+  --toast-fg:#ffffff;
+  --field-bg:#f7f7f8;
+  color-scheme: light;
+}
+/* The result window and the toolbar both follow the material's light/dark setting; the settings
+   window did not, so on a dark system it stayed bright white while the other two went dark.
+   The same resolved theme (`ui_prefs.theme`) is written to `data-theme` at boot and on the live
+   `ui-theme` event, so all three surfaces switch together. */
+:root[data-theme='dark'] {
+  --bg:#16161a; --panel:#1e1e24; --fg:#e8e8ec; --muted:#9a9aa8; --border:rgba(255,255,255,.10);
+  --accent:#5b8cf7; --accent-fg:#0e0e12; --hover:rgba(255,255,255,.07); --danger:#f87171; --ok:#4ade80;
+  --scroll-thumb: rgba(255, 255, 255, 0.20);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.34);
+  --toast-bg:#2a2a33;
+  --toast-fg:#f0f0f4;
+  --field-bg:#16161a;
+  color-scheme: dark;
 }
 * { box-sizing:border-box; }
 html, body {
@@ -18,6 +38,8 @@ body { display:flex; flex-direction:column; }
 .section { margin-bottom:22px; background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:16px 18px; }
 .section h2 { margin:0 0 4px; font-size:14px; font-weight:600; }
 .section .desc { margin:0 0 14px; color:var(--muted); font-size:12px; line-height:1.5; }
+/* A mode's one-line explanation, directly under its control. */
+.section .desc.warn { color: var(--danger); margin: 6px 0 0; }
 .row { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:9px 0; border-top:1px solid var(--border); }
 .row:first-of-type { border-top:none; }
 .row .label { font-size:13px; }
@@ -27,9 +49,11 @@ body { display:flex; flex-direction:column; }
 .field label { font-size:12px; color:var(--muted); }
 input[type=text], input[type=password], input[type=number], select, textarea {
   width:100%; padding:7px 10px; border:1px solid var(--border); border-radius:8px;
-  background:var(--bg); color:var(--fg); font-size:13px; font-family:inherit; outline:none;
+  background:var(--field-bg); color:var(--fg); font-size:13px; font-family:inherit; outline:none;
 }
 input:focus, select:focus, textarea:focus { border-color:var(--accent); }
+/* Rejected values (bad hex, temperature outside 0–2) keep their text but cannot be saved. */
+input.invalid, select.invalid, textarea.invalid { border-color:var(--danger) !important; }
 textarea { resize:vertical; min-height:64px; line-height:1.5; }
 /* Two columns normally; a single column below ~520px so inputs do not force the card (and
    the whole page) into horizontal scrolling when the window is narrow. The grid items need
@@ -56,6 +80,9 @@ textarea { resize:vertical; min-height:64px; line-height:1.5; }
 .btn.danger { color:var(--danger); border-color:rgba(229,72,77,.35); }
 .btn.danger:hover { background:rgba(229,72,77,.10); }
 .btn.sm { height:28px; padding:0 10px; font-size:12px; }
+/* Real `disabled` attribute (used by the reorder arrows) must look disabled, not just be inert. */
+.btn:disabled { opacity:.4; cursor:default; }
+.btn:disabled:hover { background:var(--panel); }
 /* Buttons must never wrap their label onto a second line when the window narrows: the flex
    row used to squeeze them until "测试"/"删除" rendered vertically and overflowed the card. */
 .btn { white-space:nowrap; flex:0 0 auto; }
@@ -70,26 +97,60 @@ textarea { resize:vertical; min-height:64px; line-height:1.5; }
 /* A long name must ellipsize rather than push the action buttons out of the card when the
    window is narrow. */
 .item-head .nm > span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
-.badge { font-size:10px; font-weight:500; padding:1px 6px; border-radius:999px; background:var(--hover); color:var(--accent); flex:0 0 auto; }
+.badge { font-size:11px; font-weight:500; padding:1px 6px; border-radius:999px; background:var(--hover); color:var(--accent); flex:0 0 auto; }
 .badge.danger { background:rgba(229,72,77,.12); color:var(--danger); }
 .item-head .sub { font-size:11.5px; color:var(--muted); margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.item-actions { display:flex; align-items:center; gap:6px; flex:0 0 auto; }
+.item-actions { display:flex; align-items:center; gap:6px; flex:0 0 auto; flex-wrap:wrap; justify-content:flex-end; }
 .item-body { margin-top:12px; padding-top:12px; border-top:1px dashed var(--border); display:grid; gap:10px; }
 .hint-inline { font-size:11.5px; color:var(--muted); }
 .empty-state { color:var(--muted); font-size:12.5px; padding:14px 0; text-align:center; }
 .kv { display:grid; grid-template-columns:130px 1fr; gap:6px 12px; font-size:12.5px; }
 .kv .k { color:var(--muted); }
 .kv .v { word-break:break-all; }
+/* Path and its "open folder" button share one grid cell; the path must be allowed to shrink. */
+.path-row { display:flex; align-items:flex-start; gap:10px; flex-wrap:wrap; }
+.path-row .path-text { min-width:0; word-break:break-all; }
 .mono { font-family:Consolas,monospace; font-size:12px; }
 a.link { color:var(--accent); text-decoration:none; cursor:pointer; }
-.is-off { opacity:.5; }
+/* A disabled card stays legible: fading the whole card to 50% made its name unreadable. Dim the
+   frame and background instead, and mark it as disabled with a dashed border. */
+.is-off { filter:none; border-style:dashed; background:transparent; }
+.is-off .item-head .nm { color:var(--muted); }
 .toolbar-line { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+/* Presets are a shortcut, not the first thing to scan: keep the twelve buttons collapsed. */
+.presets summary {
+  cursor:pointer; padding:2px 0; font-size:12px; color:var(--muted);
+  user-select:none; list-style-position:inside;
+}
+.presets summary:hover { color:var(--fg); }
+.presets[open] summary { margin-bottom:8px; }
+/* A full-width nudge that belongs to the page, not to a card section. */
+.notice {
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+  margin-bottom:14px; padding:10px 14px; border:1px solid var(--border);
+  border-radius:10px; background:var(--panel); font-size:12.5px;
+}
+.notice .notice-text { min-width:0; }
+/* Persistent connection-test result: the toast summarises, this keeps the detail readable. */
+.test-result { max-width:240px; font-size:12px; line-height:1.45; text-align:right; white-space:normal; overflow-wrap:anywhere; }
+.test-result:empty { display:none; }
+.test-result.ok { color:var(--ok); }
+.test-result.err { color:var(--danger); }
 .toast {
   position:fixed; left:50%; bottom:22px; transform:translateX(-50%) translateY(20px);
-  background:#1b1f2a; color:#fff; padding:9px 16px; border-radius:9px; font-size:12.5px;
-  opacity:0; pointer-events:none; transition:all .2s ease; z-index:100;
+  display:flex; align-items:center; gap:12px; max-width:min(560px, calc(100vw - 40px));
+  background:var(--toast-bg); color:var(--toast-fg); padding:9px 16px; border-radius:9px; font-size:12.5px;
+  opacity:0; pointer-events:none; transition:all .2s ease; z-index:100; text-align:center;
 }
 .toast.show { opacity:1; transform:translateX(-50%) translateY(0); }
+/* Only an undo toast is interactive; plain messages must not block the page underneath. */
+.toast.with-action { pointer-events:auto; }
+.toast-action {
+  flex:0 0 auto; padding:3px 8px; border:none; border-radius:6px;
+  background:transparent; color:var(--toast-fg); font:inherit; font-weight:600; cursor:pointer;
+  text-decoration:underline; text-underline-offset:2px;
+}
+.toast-action:hover { background:rgba(255,255,255,.10); }
 
 /* ---- action colour picker ---- */
 .swatch {
@@ -166,11 +227,8 @@ a.link { color:var(--accent); text-decoration:none; cursor:pointer; }
 
 /* ---- scrollbars ---- */
 /* Same treatment as the result window: a thin tinted thumb on a transparent track, instead
- * of the default grey scrollbar with arrows. */
-:root {
-  --scroll-thumb: rgba(24, 24, 27, 0.20);
-  --scroll-thumb-hover: rgba(24, 24, 27, 0.34);
-}
+ * of the default grey scrollbar with arrows. The thumb colours live in the theme blocks above
+ * so they stay visible on both surfaces. */
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--scroll-thumb) transparent;

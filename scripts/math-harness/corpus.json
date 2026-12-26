@@ -1,0 +1,18 @@
+[
+  {
+    "name": "01-breadth",
+    "text": "1. 分式\n$$\n\\frac{a+b}{c-d}\n$$\n说明：表示两个代数式相除得到的分式。\n\n2. 根式\n$$\n\\sqrt{x^2+y^2}\n$$\n说明：表示平面上点 $(x,y)$ 到原点的距离。\n\n3. 求和\n$$\n\\sum_{i=1}^{n} i=\\frac{n(n+1)}{2}\n$$\n说明：表示从 $1$ 到 $n$ 的整数求和公式。\n\n4. 积分\n$$\n\\int_{a}^{b} f(x)\\,dx\n$$\n说明：表示函数 $f(x)$ 在区间 $[a,b]$ 上的定积分。\n\n5. 极限\n$$\n\\lim_{x\\to 0}\\frac{\\sin x}{x}=1\n$$\n说明：表示当 $x$ 趋近于 $0$ 时正弦函数与 $x$ 之比的极限。\n\n6. 矩阵\n$$\nA=\\begin{pmatrix}\n1 & 2\\\\\n3 & 4\n\\end{pmatrix}\n$$\n说明：表示一个 $2\\times 2$ 的矩阵。\n\n7. 行列式\n$$\n\\begin{vmatrix}\na & b\\\\\nc & d\n\\end{vmatrix}=ad-bc\n$$\n说明：表示 $2\\times 2$ 矩阵行列式的计算公式。\n\n8. 分段函数\n$$\nf(x)=\\begin{cases}\nx^2, & x\\ge 0,\\\\\n-x, & x<0.\n\\end{cases}\n$$\n说明：表示根据 $x$ 的取值不同而采用不同表达式的分段函数。\n\n9. 二项式系数\n$$\n\\binom{n}{k}=\\frac{n!}{k!(n-k)!}\n$$\n说明：表示从 $n$ 个元素中选取 $k$ 个元素的组合数。\n\n10. 连乘\n$$\n\\prod_{k=1}^{n} k=n!\n$$\n说明：表示从 $1$ 到 $n$ 的整数连乘得到阶乘。\n\n11. 偏导数\n$$\n\\frac{\\partial^2 f}{\\partial x\\,\\partial y}\n$$\n说明：表示函数 $f$ 先对 $x$ 再对 $y$ 求二阶混合偏导数。\n\n12. 向量\n$$\n\\vec{v}=(v_1,v_2,v_3)\n$$\n说明：表示三维空间中的一个向量。"
+  },
+  {
+    "name": "02-inline-prose",
+    "text": "正态分布是常见的连续概率分布，其概率密度函数为 $f(x)=\\frac{1}{\\sqrt{2\\pi}\\sigma}e^{-\\frac{(x-\\mu)^2}{2\\sigma^2}}$。其中均值 $\\mu$ 决定分布中心，标准差 $\\sigma$ 决定曲线胖瘦：$\\sigma$ 越大越分散。任何正态变量 $x$ 都可通过标准化变换 $z=\\frac{x-\\mu}{\\sigma}$ 化为标准正态分布 $N(0,1)$。实际应用中常遵循 68-95-99.7 法则：约 $68\\%$ 的数据落在 $\\mu\\pm\\sigma$ 内，约 $95\\%$ 落在 $\\mu\\pm2\\sigma$ 内，约 $99.7\\%$ 落在 $\\mu\\pm3\\sigma$ 内。身高、测量误差等许多现象都近似服从正态分布。"
+  },
+  {
+    "name": "03-advanced",
+    "text": "以下是 6 个进阶排版示例，均为可直接用于大多数支持 LaTeX 的 Markdown 渲染器的写法。\n\n---\n\n### 1）对齐的多行推导（`aligned`）\n\n$$\n\\begin{aligned}\n(x+y)^2 &= (x+y)(x+y) \\\\\n        &= x^2 + xy + yx + y^2 \\\\\n        &= x^2 + 2xy + y^2\n\\end{aligned}\n$$\n\n用 `aligned` 配合 `&` 对齐等号，把多步推导排成整齐的一列。\n\n---\n\n### 2）大括号分段函数（`cases`）\n\n$$\nf(x)=\n\\begin{cases}\nx^2, & x \\ge 0,\\\\\n-x,  & x < 0.\n\\end{cases}\n$$\n\n用 `cases` 环境生成左侧大括号，并按条件把函数定义分段列出。\n\n---\n\n### 3）矩阵与行列式\n\n$$\nA=\\begin{pmatrix}\n1 & 2 & 3\\\\\n0 & 1 & 4\\\\\n5 & 6 & 0\n\\end{pmatrix},\n\\qquad\n\\det A=\n\\begin{vmatrix}\n1 & 2 & 3\\\\\n0 & 1 & 4\\\\\n5 & 6 & 0\n\\end{vmatrix}\n=1\n$$\n\n用 `pmatrix` 排圆括号矩阵、`vmatrix` 排行列式竖线，并用 `\\qquad` 拉开两者的间距。\n\n---\n\n### 4）带上下限的积分\n\n$$\n\\int_{0}^{\\pi/2}\\sin x\\,\\mathrm{d}x\n= \\left[-\\cos x\\right]_{0}^{\\pi/2}\n= 1\n$$\n\n用 `\\int_{下限}^{上限}` 标注积分限，配合 `\\left[...\\right]` 表示带上下限的原函数。\n\n---\n\n### 5）大型运算符与上下标嵌套\n\n$$\n\\sum_{k=1}^{n}\\sum_{j=1}^{k} a_{j}\n= \\sum_{k=1}^{n} \\frac{k(k+1)}{2}\n= \\frac{n(n+1)(n+2)}{6}\n$$\n\n把求和号 `\\sum` 的上下限与嵌套下标 `a_{j}` 组合使用，展示多重求和与分式的层次。\n\n---\n\n### 6）带 `\\text{}` 中文说明的公式\n\n$$\nP(A\\mid B)=\\frac{P(A\\cap B)}{P(B)},\n\\qquad \\text{其中 } P(B)>0\n$$\n\n用 `\\text{}` 在公式中插入中文说明文字，使公式自带条件注释而不破坏数学排版。"
+  },
+  {
+    "name": "04-tricky",
+    "text": "**向量范数**\n\n$$\n\\|x\\|_p=\\left(\\sum_{i=1}^{n}|x_i|^p\\right)^{1/p},\\qquad p\\ge 1.\n$$\n\n**傅里叶变换**\n\n$$\n\\hat f(\\xi)=\\int_{-\\infty}^{\\infty}f(x)e^{-2\\pi i\\xi x}\\,dx.\n$$\n\n**贝叶斯公式**\n\n$$\nP(A\\mid B)=\\frac{P(B\\mid A)P(A)}{P(B)}.\n$$\n\n**泰勒展开**\n\n$$\nf(x)=\\sum_{k=0}^{n}\\frac{f^{(k)}(a)}{k!}(x-a)^k+R_n(x).\n$$\n\n**欧拉-拉格朗日方程**\n\n$$\n\\frac{\\partial L}{\\partial q}-\\frac{d}{dt}\\left(\\frac{\\partial L}{\\partial \\dot q}\\right)=0.\n$$\n\n**包含 \\left( \\right) 自动缩放的表达式**\n\n$$\n\\left(\\sum_{i=1}^{n}a_i^2\\right)\\left(\\sum_{j=1}^{m}b_j^2\\right)\\ge \\left(\\sum_{i=1}^{n}a_i b_i\\right)^2.\n$$\n\n**包含 \\underbrace 的表达式**\n\n$$\n\\underbrace{a_1+a_2+\\cdots+a_n}_{n\\text{ 项}}=\\sum_{k=1}^{n}a_k.\n$$\n\n**包含 \\overrightarrow 的公式**\n\n$$\n\\overrightarrow{AB}+\\overrightarrow{BC}=\\overrightarrow{AC}.\n$$"
+  }
+]

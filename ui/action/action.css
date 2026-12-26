@@ -17,6 +17,11 @@
 :root {
   --glass-a: 0.62;
   --bg: rgba(255, 255, 255, var(--glass-a));
+  /* Opaque theme base, painted UNDER the tint. The tint alone is translucent, so without this
+     the window showed the desktop through it whenever the native backdrop was missing — and
+     when the desktop was a dark lock screen, light-theme near-black text became black on
+     black. This base guarantees the text always has a readable surface. */
+  --bg-solid: #ffffff;
   --fg: #18181b;
   --muted: #6b7280;
   --border: rgba(0, 0, 0, 0.08);
@@ -36,6 +41,7 @@
 }
 :root[data-theme='dark'] {
   --bg: rgba(28, 28, 30, var(--glass-a));
+  --bg-solid: #1c1c1e;
   --fg: #ececee;
   --muted: #a1a1aa;
   --border: rgba(255, 255, 255, 0.12);
@@ -52,21 +58,39 @@
   --scroll-thumb-hover: rgba(255, 255, 255, 0.36);
 }
 /* Material "none" has no backdrop to reveal, so the surface must be opaque. */
-:root[data-material='none'] { --bg: #ffffff; }
-:root[data-theme='dark'][data-material='none'] { --bg: #232326; }
+:root[data-material='none'] { --bg: #ffffff; --bg-solid: #ffffff; }
+:root[data-theme='dark'][data-material='none'] { --bg: #232326; --bg-solid: #232326; }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 [hidden] { display: none !important; }
 
 html, body {
   height: 100%;
-  background: transparent;
+  /* The tint from the 不透明度 setting, painted by the page on top of the native backdrop.
+   *
+   * This used to be `transparent`, which meant the 不透明度 slider did nothing at all (`--bg`
+   * was defined and never used) and, worse, that losing the native backdrop left the window
+   * literally see-through: Windows drops Mica/Acrylic for a window that stays open across a
+   * lock/unlock cycle, so the page showed the dark desktop while the light theme still painted
+   * near-black text — black on black, until toggling a material setting brought the backdrop
+   * back.
+   *
+   * Painting `--bg` fixes both: the slider now works as documented (its alpha is how much of
+   * the material shows through), and the text always sits on a surface of its own hue. */
+  background: var(--bg);
   overflow: hidden;
   color: var(--fg);
   font-family: 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
   font-size: 14px;
   line-height: 1.7;
   -webkit-font-smoothing: antialiased;
+}
+/* Last resort: the backend confirms DWM has no backdrop at all (reported on `ui-theme`). The
+   tint alone is translucent, so at low opacity the desktop would still show through; this makes
+   the surface fully opaque instead. Only applied when the backdrop is genuinely gone. */
+:root[data-no-material] body,
+:root[data-no-material] {
+  background: var(--bg-solid);
 }
 
 .card {
@@ -263,6 +287,35 @@ html, body {
   background: var(--code-bg); border-radius: 8px;
   overflow: auto;
 }
+
+/* ---- math (KaTeX) ----
+ * KaTeX renders two layers: MathML (kept for screen readers) and a visual `.katex-html` clone.
+ * Only the visual one is shown by katex.css; nothing extra is needed here, except that a
+ * formula must not inherit the paragraph's line-height or it sits off its baseline.
+ */
+.md .katex { line-height: 1.2; }
+/* A formula being generated (its closing delimiter has not arrived yet). Shown as source so it
+   does not snap from plain text into a formula mid-stream. */
+.md code.math-pending {
+  font-family: 'Cascadia Mono', Consolas, 'SF Mono', Menlo, monospace;
+  font-size: 12.5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+/* A formula KaTeX rejected. Showing the source is more useful than hiding the mistake, and the
+   title attribute (set in action.js) explains why. */
+.md code.math-error {
+  font-family: 'Cascadia Mono', Consolas, 'SF Mono', Menlo, monospace;
+  font-size: 12.5px;
+  background: rgba(220, 38, 38, 0.10);
+  color: var(--danger);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+/* Display formulas should break out of the text column rather than forcing it wider. */
+.md .katex-display { overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
 .md pre code { background: transparent; padding: 0; font-size: 12.5px; line-height: 1.6; }
 .md table {
   border-collapse: collapse; margin: 0 0 10px; font-size: 13px;

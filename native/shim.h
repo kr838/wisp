@@ -187,6 +187,25 @@ void sh_stats(void* h, int32_t* down, int32_t* up, int32_t* move, int32_t* wheel
 /** Format the last raw hook events into `buf`. Returns bytes written (excluding NUL). */
 int32_t sh_dump_events(void* h, char* buf, int32_t buflen);
 
+/**
+ * Retrieval-worker health, for hosts and tests that must distinguish a live engine from one
+ * that only *looks* live.
+ *
+ * `IsRunning()` keeps returning 1 after the system silently removed the hook, and it also
+ * stayed 1 while every retrieval was being dropped because the worker was wedged. These
+ * counters expose that difference.
+ *
+ *   busy        — a retrieval is in flight right now
+ *   timedOut    — the watchdog declared the in-flight retrieval hung and reopened the gate
+ *   recovered   — how many times the worker thread had to be respawned
+ */
+void sh_worker_health(void* h, int32_t* busy, int32_t* timedOut, int32_t* recovered);
+/**
+ * Reinstall the OS hooks. Safe to call at any time; a host can use it as a "repair" action
+ * without restarting the app.
+ */
+int32_t sh_reinstall_hooks(void* h);
+
 #ifdef __cplusplus
 }
 #endif

@@ -13,33 +13,80 @@
 #[derive(Default)]
 pub struct SseBuffer {
     buf: Vec<u8>,
+    /// Set once a single line exceeded `MAX_LINE_BYTES`. The rest of that line is discarded
+    /// instead of accumulated: a gateway that never sends `\n` used to grow this buffer until
+    /// the process ran out of memory.
+    discarding: bool,
 }
+
+/// Longest single SSE line that is kept.
+///
+/// A `data:` line carries one JSON delta. Even a large tool call or reasoning blob is far
+/// below this; anything larger is a malformed or hostile stream.
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 impl SseBuffer {
     /// Append a chunk and return every complete line it now contains (decoded).
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.buf.extend_from_slice(chunk);
         let mut lines = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            // Drop the trailing '\n' and an optional '\r'.
-            let mut end = line.len() - 1;
-            if end > 0 && line[end - 1] == b'\r' {
-                end -= 1;
+        let mut rest = chunk;
+        loop {
+            // A discarded line ends here and is dropped; carry on with the next one.
+            if self.discarding {
+                match rest.iter().position(|b| *b == b'\n') {
+                    Some(pos) => {
+                        self.discarding = false;
+                        rest = &rest[pos + 1..];
+                        continue;
+                    }
+                    None => return lines,
+                }
             }
-            lines.push(String::from_utf8_lossy(&line[..end]).into_owned());
+            self.buf.extend_from_slice(rest);
+            match self.buf.iter().position(|b| *b == b'\n') {
+                Some(pos) => {
+                    let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                    lines.push(decode_line(&line));
+                    rest = &[];
+                    if self.buf.len() > MAX_LINE_BYTES {
+                        // A partial line is already too large: drop it and skip to the newline.
+                        self.buf.clear();
+                        self.discarding = true;
+                    }
+                    continue;
+                }
+                None => {
+                    if self.buf.len() > MAX_LINE_BYTES {
+                        self.buf.clear();
+                        self.discarding = true;
+                    }
+                    return lines;
+                }
+            }
         }
-        lines
     }
 
     /// Flush whatever is left (a final line without a newline).
     pub fn finish(&mut self) -> Option<String> {
+        if self.discarding {
+            self.discarding = false;
+            return None;
+        }
         if self.buf.is_empty() {
             return None;
         }
         let line = std::mem::take(&mut self.buf);
         Some(String::from_utf8_lossy(&line).into_owned())
     }
+}
+
+/// Decode one raw line, dropping the trailing `\n` (and an optional `\r`).
+fn decode_line(line: &[u8]) -> String {
+    let mut end = line.len().saturating_sub(1);
+    if end > 0 && line[end - 1] == b'\r' {
+        end -= 1;
+    }
+    String::from_utf8_lossy(&line[..end]).into_owned()
 }
 
 /// Truncate to at most `max` characters (never splits a UTF-8 sequence).

@@ -1,0 +1,10 @@
+[
+  {
+    "name": "09-messy",
+    "text": "定积分是“分割、近似、求和、取极限”的极限过程：$\\int_a^b f(x)\\,dx$ 表示有向面积；不定积分则记作 (\\int f(x)\\,dx=F(x)+C)。若 \\(F'(x)=f(x)\\)，有\n$$ \\int_a^b f(x)\\,dx=F(b)-F(a). $$\n微元法中常用 [\\Delta m\\approx \\rho\\,\\Delta V] 估算质量，例如 $5\\,\\mathrm{kg}$ 的物体；简单验算 (\\int_0^1 x\\,dx=\\tfrac12)。为强调标注，可写 $\\int f(x)\\,dx=F(x)+\\text{中文}$。价格约 $5 to $10。应用时注意单位、量纲与积分上下限。"
+  },
+  {
+    "name": "10-deep-nest",
+    "text": "$$\\left( \\sqrt{\\frac{x+1}{x-1}}+\\sqrt{\\frac{y}{z}} \\right)$$\n$$\\begin{vmatrix}\n\\frac{a}{b} & \\frac{c}{d}\\\\\n\\frac{e}{f} & \\frac{g}{h}\n\\end{vmatrix}$$\n$$\\sum_{\\frac{i}{n}\\le k\\le \\frac{j}{m}} a_k$$\n$$\\begin{cases}\n\\begin{aligned}\nx &= \\frac{a+b}{c},\\\\\ny &= \\frac{d-e}{f},\n\\end{aligned}\n& \\text{if } \\frac{p}{q}>0,\\\\\n0, & \\text{otherwise}.\n\\end{cases}$$\n$$x_{a_{b_{c}}}^{d^{e^{f}}}$$"
+  }
+]

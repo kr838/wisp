@@ -40,11 +40,19 @@
   --active: rgba(255, 255, 255, 0.13);
   --edge: rgba(255, 255, 255, 0.09);
   --edge-line: rgba(255, 255, 255, 0.13);
-  --divider: rgba(255, 255, 255, 0.15);
+  /* 0.15 white over the dark fallback surface is ~1.6:1 — effectively invisible. At 0.5 the
+     hairline is ~5:1, so the group boundary survives on any dark material. */
+  --divider: rgba(255, 255, 255, 0.5);
 }
 /* Material "none": there is no backdrop to reveal, so use an opaque surface. */
 :root[data-material='none'] { --card: #ffffff; }
 :root[data-theme='dark'][data-material='none'] { --card: #232326; }
+/* Windows drops Mica/Acrylic for windows that stay open across a lock/unlock cycle. The pill
+   would then be a translucent strip over whatever is behind it — with light-theme near-black
+   text on a dark desktop that reads as black on black. `data-no-material` is reported by the
+   backend, so this only kicks in when the native backdrop really is missing. */
+:root[data-no-material] { --card: #ffffff; }
+:root[data-theme='dark'][data-no-material] { --card: #232326; }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -70,17 +78,30 @@ body {
   display: flex;
   flex-direction: row;
   align-items: center;
+  /* `safe center` keeps the normal (window == content) case centred, but falls back to
+     flex-start when the row is wider than the window. Plain `center` + overflow makes the
+     overflowing left side unreachable: scrollLeft cannot go negative. */
   justify-content: center;
+  justify-content: safe center;
   gap: 2px;
   width: 100%;
   height: 100%;
   padding: 0 4px;
   border-radius: 8px;
   background: var(--card);
-  overflow: hidden;
+  /* The backend caps the window at the desktop width; content beyond that must stay
+     reachable instead of being clipped by `overflow: hidden`. */
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* A 4px scrollbar fits inside the 36px bar without pushing the 28px chips out of line. */
+  scrollbar-width: thin;
+  scrollbar-color: var(--divider) transparent;
   /* Inset hairline + soft top highlight: elevation that fits inside the window. */
   box-shadow: inset 0 0 0 0.5px var(--edge-line), inset 0 1px 0 0 var(--edge);
 }
+.pill::-webkit-scrollbar { height: 4px; }
+.pill::-webkit-scrollbar-track { background: transparent; }
+.pill::-webkit-scrollbar-thumb { background: var(--divider); border-radius: 2px; }
 
 /* An action chip. flex:0 0 auto keeps the measured width honest. */
 .act {
@@ -116,12 +137,22 @@ body {
 .act.muted:hover { background: var(--hover); color: var(--text); }
 .act.muted:active { background: var(--active); }
 
-/* One hairline before the utility group. */
+/* One hairline before the utility group. The 7px box carries the whole footprint (the line is
+   drawn inside it) so `measure()` can sum border boxes without also reading margins. */
 .gap {
+  position: relative;
   flex: 0 0 auto;
-  width: 1px;
+  width: 7px;
   height: 15px;
-  margin: 0 3px;
+  pointer-events: none;
+}
+.gap::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 0;
+  width: 1px;
+  height: 100%;
   background: var(--divider);
 }
 
@@ -140,8 +171,34 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* A failure is the only thing the user can act on; --text-dim is too easy to miss. */
+.hint.error { color: var(--text); }
 
+/* The ring uses the theme's text colour, not the chip accent: accent colours fall below 4.5:1
+   on the dark surface, and an accent-coloured ring would be just as hard to see as the label.
+   `outline-offset: -2px` keeps it inside the chip so scrolling/overflow can never clip it. */
 .act:focus-visible {
-  outline: 2px solid var(--c, var(--text));
+  outline: 2px solid var(--text);
   outline-offset: -2px;
+}
+
+/* Coloured labels are picked against white, where every preset is ≥4.6:1. On the dark tint the
+   same hues drop to ~2.6–3.4:1. Mixing each one toward white lifts all presets above 4.5:1
+   without flattening the colour to grey; `color-mix` also covers user-chosen action colours. */
+:root[data-theme='dark'] .act:not(.muted) {
+  color: color-mix(in srgb, var(--c, #ffffff) 62%, #ffffff);
+}
+:root[data-theme='dark'] .act:not(.muted):hover {
+  color: color-mix(in srgb, var(--c, #ffffff) 48%, #ffffff);
+}
+
+/* Entrance: opacity only. Animating size/transform would move the pill after the backend has
+   already sized the window to it, which reads as a layout jump. The attribute is toggled once
+   per selection payload, so re-renders (busy/error) do not replay the fade. */
+@keyframes toolbar-in {
+  from { opacity: 0; }
+}
+:root[data-enter] #root { animation: toolbar-in 140ms ease-out both; }
+@media (prefers-reduced-motion: reduce) {
+  :root[data-enter] #root { animation: none; }
 }

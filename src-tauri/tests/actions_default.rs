@@ -68,3 +68,46 @@ fn migration_appends_search_disabled_for_old_configs() {
     let search = s.actions.iter().find(|a| a.id == "search").unwrap();
     assert!(!search.enabled, "migrated search must be off so nothing changes visually");
 }
+
+#[test]
+fn local_actions_are_never_deletable() {
+    // 复制/搜索 are recognised by a fixed id (`store::is_local_action`) and 添加动作 can only
+    // create ordinary prompt actions, so deleting one lost the feature permanently. Both the
+    // editor (no 删除 button) and the backend (`ensure_local_actions`, run by `load`'s migration
+    // and by every `merge`) now guarantee they exist.
+    let js = include_str!("../../ui/settings.js");
+    // No replacement label either: the local action simply has one control fewer.
+    assert!(
+        !js.contains("不可删除"),
+        "the editor must not add a '不可删除' label — it is visual noise"
+    );
+    // The 删除 button must live only on the non-local branch of the `isLocal` check.
+    assert!(
+        js.contains(": el('button', { class: 'btn sm danger', text: '删除'"),
+        "the 删除 button must only be rendered for non-local actions"
+    );
+    assert!(
+        js.contains("isLocal") && js.contains("? null"),
+        "local actions must render no 删除 button at all"
+    );
+
+    let rs = include_str!("../src/store.rs");
+    assert!(
+        rs.contains("fn ensure_local_actions"),
+        "the backend must restore a missing local action"
+    );
+    // Both entry points: the schema migration and every patch merge (the definition itself is
+    // the third match, hence `&mut s` / `&mut next` as the call markers).
+    assert!(
+        rs.contains("ensure_local_actions(&mut s)"),
+        "load()'s migration must restore a missing local action"
+    );
+    assert!(
+        rs.contains("ensure_local_actions(&mut next)"),
+        "every merge() must restore a missing local action"
+    );
+    assert!(
+        rs.contains("pub const CURRENT_SCHEMA: u32 = 4"),
+        "restoring deleted local actions needs its own schema version"
+    );
+}

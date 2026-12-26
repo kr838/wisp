@@ -74,3 +74,30 @@ fn byte_chunks_split_at_every_boundary_never_panic() {
     assert!(line.contains("你好🙂world"), "got: {line}");
     assert_eq!(buf.finish(), None);
 }
+
+#[test]
+fn an_unterminated_line_cannot_grow_without_bound() {
+    // A gateway that never sends '\n' used to grow the buffer until the process ran out of
+    // memory. Oversized data is discarded, and the stream keeps working afterwards.
+    let mut buf = SseBuffer::default();
+    let huge = vec![b'x'; 5 * 1024 * 1024];
+    assert!(buf.push(&huge).is_empty());
+    // The oversized partial line is dropped; a normal line that follows still parses.
+    let lines = buf.push(b"\ndata: ok\n");
+    assert_eq!(lines, vec!["data: ok".to_string()]);
+    assert_eq!(buf.finish(), None);
+}
+
+#[test]
+fn a_line_split_across_chunks_is_not_flushed_early() {
+    // The read loop used to call `finish()` after every chunk, which flushed a half-received
+    // JSON line as if it were complete. Any response whose payload straddled two network reads
+    // then failed with 「无法解析的流数据」. `push` must return nothing until the newline.
+    let mut buf = SseBuffer::default();
+    assert!(buf.push(br#"data: {"choices":[{"delta":{"cont"#).is_empty());
+    let lines = buf.push(b"ent\":\"hello\"}}]}\n");
+    assert_eq!(lines.len(), 1, "exactly one complete line");
+    assert!(lines[0].contains("hello"));
+    // `finish()` on a still-partial buffer is only for the end of the stream.
+    assert!(buf.finish().is_none());
+}

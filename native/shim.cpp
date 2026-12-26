@@ -123,6 +123,9 @@ struct MouseCtx
     RECT windowRect;
     DWORD clipboardSequence;
     bool hasWindowRect;
+    /// Short label for the diagnostic ring buffer ("down", "up", "move", …). Carried as a
+    /// fixed array because the hook callback must not touch anything that can allocate.
+    char tag[8];
 };
 
 struct KeyCtx
@@ -189,44 +192,93 @@ class SelHook
 {
   public:
     SelHook() = default;
-    ~SelHook() { Shutdown(); }
+    ~SelHook()
+    {
+        // An async stop may still be inside Stop() using this object. Join it before any
+        // member is destroyed: `sh_destroy` used to delete the object while that helper thread
+        // was still running, which is a use-after-free.
+        WaitForStopped();
+        Shutdown();
+    }
 
     int Start(SSelectionCb onSel, SMouseCb onMouse, SKeyCb onKey, void* user)
     {
         if (running_.load())
             return 1;
+        // A restart issued while an async stop is still tearing down must wait for it. Without
+        // this, `hookThread_ = std::thread(...)` assigned a joinable thread (std::terminate) or
+        // the new run raced the old one's teardown.
+        WaitForStopped();
+        // Leftovers from a previous Start that failed halfway (worker started, events missing):
+        // join them so this run starts from a clean slate.
+        JoinThreads();
+
         onSel_ = onSel;
         onMouse_ = onMouse;
         onKey_ = onKey;
         user_ = user;
-        lastError_.clear();
+        SetError(std::string());
 
         EnableDpiAwareness();
 
-        // Calling-thread (STA) UIA client for the synchronous path.
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        comInitialized_ = SUCCEEDED(hr);
-        if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE)
-            pUIAutomation_ = CreateUiaAutomation();
+        {
+            std::lock_guard<std::mutex> lk(queueMutex_);
+            queue_.clear();
+        }
+        dispatchStop_.store(false);
+        {
+            // Gesture state belongs to one run; a stale clipboard sequence from before the stop
+            // would make the first automatic retrieval think the user already copied.
+            std::lock_guard<std::mutex> lk(gestureMutex_);
+            lastMouseDownPos_ = {0, 0};
+            lastMouseUpPos_ = {0, 0};
+            lastLastMouseUpPos_ = {0, 0};
+            lastMouseDownTime_ = 0;
+            lastMouseUpTime_ = 0;
+            isLastValidClick_ = false;
+            lastWindowHandler_ = nullptr;
+            hasLastWindowRect_ = false;
+            mouseDownCursor_ = nullptr;
+            mouseUpCursor_ = nullptr;
+            clipboardSequence_ = 0;
+        }
+        sequence_.store(0);
 
         if (!worker_.Start(this))
         {
-            lastError_ = "failed to start retrieval worker";
+            SetError("failed to start retrieval worker");
             return 0;
         }
 
         stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         readyEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!stopEvent_ || !readyEvent_)
+        reinstallEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!stopEvent_ || !readyEvent_ || !reinstallEvent_)
         {
-            lastError_ = "failed to create events";
+            SetError("failed to create events");
+            JoinThreads();
             return 0;
         }
         running_.store(true);
-        dispatchStop_.store(false);
         dispatchThread_ = std::thread(&SelHook::DispatchLoop, this);
         hookThread_ = std::thread(&SelHook::HookThreadProc, this);
-        WaitForSingleObject(readyEvent_, 3000);
+        // The hook thread signals readiness only after installing the hooks, so a timeout here
+        // means the engine is not usable. `Start` used to return success unconditionally, which
+        // reported a running engine that could never deliver a selection.
+        DWORD ready = WaitForSingleObject(readyEvent_, 3000);
+        if (ready != WAIT_OBJECT_0)
+        {
+            SetError("hook thread did not initialise");
+            Stop();
+            return 0;
+        }
+        // At least the mouse hook is required: keyboard-only cannot detect a selection.
+        if (!mouseHook_.load())
+        {
+            SetError("failed to install the mouse hook");
+            Stop();
+            return 0;
+        }
         return 1;
     }
 
@@ -244,6 +296,15 @@ class SelHook
         // The caller is the Tauri UI thread when the tray item is toggled, so anything that
         // blocks here freezes the whole app (tray menu stops opening, windows stop repainting).
         // `StopAsync` therefore does the teardown on a helper thread.
+        JoinThreads();
+    }
+
+    /// Join every engine thread and release the per-run handles.
+    ///
+    /// Shared by `Stop` and the failure path of `Start`, so a half-started engine cannot leave
+    /// a joinable thread behind (assigning over one calls `std::terminate`).
+    void JoinThreads()
+    {
         if (stopEvent_)
             SetEvent(stopEvent_);
         dispatchStop_.store(true);
@@ -266,39 +327,66 @@ class SelHook
             CloseHandle(readyEvent_);
             readyEvent_ = nullptr;
         }
-        if (pUIAutomation_)
+        if (reinstallEvent_)
         {
-            pUIAutomation_->Release();
-            pUIAutomation_ = nullptr;
+            CloseHandle(reinstallEvent_);
+            reinstallEvent_ = nullptr;
         }
-        if (comInitialized_)
-            CoUninitialize();
-        comInitialized_ = false;
     }
 
     /**
-     * Run `Stop` on a detached helper thread so the caller never waits.
+     * Run `Stop` on a helper thread so the caller never waits.
      *
      * Used by the host when the stop originates on its UI thread (tray toggle): a join that
      * waits on a third-party COM call there would freeze the whole application.
      *
-     * The hook object must outlive the teardown, so `sh_destroy` is only safe once this has
-     * finished. The host recreates the engine on the next start and calls `sh_destroy` at
-     * process exit, both of which happen after a stop has been requested — the small window
-     * in between is covered by `stopping_` keeping a second Stop from racing the first.
+     * The thread is a member, not a detached lambda, so `WaitForStopped` can join it. Detaching
+     * meant `sh_destroy` deleted the object while the helper was still using it (UAF).
      */
     void StopAsync()
     {
         bool expected = false;
         if (!stopping_.compare_exchange_strong(expected, true))
             return;
-        std::thread([this] {
+        // Join a previously finished helper before reusing the member.
+        if (stopThread_.joinable())
+            stopThread_.join();
+        stopThread_ = std::thread([this] {
             Stop();
             stopping_.store(false);
-        }).detach();
+        });
+    }
+
+    /// Block until an in-progress async stop has fully finished.
+    void WaitForStopped()
+    {
+        if (stopThread_.joinable())
+            stopThread_.join();
+        while (stopping_.load())
+            Sleep(1);
     }
 
     void Shutdown() { Stop(); }
+
+    /// Diagnostics for hosts and tests (see `sh_worker_health`).
+    void WorkerHealth(int32_t* busy, int32_t* timedOut, int32_t* recovered) const
+    {
+        worker_.Health(busy, timedOut, recovered);
+    }
+
+    /// Ask the hook thread to reinstall the hooks. Returns the current mouse-hook state.
+    ///
+    /// The install happens on the hook thread (see `CheckHooks`); this only raises the flag and
+    /// briefly waits so the caller learns whether the hook is installed.
+    int32_t ReinstallHooks()
+    {
+        if (!running_.load() || !reinstallEvent_)
+            return 0;
+        SetEvent(reinstallEvent_);
+        for (int i = 0; i < 100; ++i)
+            Sleep(5);
+        return mouseHook_.load() ? 1 : 0;
+    }
 
     bool IsRunning() const { return running_.load(); }
 
@@ -339,9 +427,13 @@ class SelHook
         c.globalFilterList = globalFilterList_;
         c.excludeClipboardCursorDetect = ftlExcludeCursor_;
         c.includeClipboardDelayRead = ftlIncludeDelay_;
-        c.mouseDownCursor = mouseDownCursor_;
-        c.mouseUpCursor = mouseUpCursor_;
-        c.clipboardSequence = clipboardSequence_;
+        {
+            // The cursors and the clipboard sequence are written by the dispatch thread.
+            std::lock_guard<std::mutex> gl(gestureMutex_);
+            c.mouseDownCursor = mouseDownCursor_;
+            c.mouseUpCursor = mouseUpCursor_;
+            c.clipboardSequence = clipboardSequence_;
+        }
         return c;
     }
 
@@ -359,17 +451,33 @@ class SelHook
             ~Guard() { f->store(false); }
         } g{&syncInFlight_};
 
+        // UIAutomation is apartment-bound: the client must be created AND released on the same
+        // thread. A client cached in `Start()` belonged to the thread that started the engine,
+        // while `sh_get_current_selection` is called from whatever thread the host uses, and
+        // `Stop()` released it on a third one. Create it here instead; the engine's own worker
+        // (the path the app actually uses) has its own MTA client.
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        const bool uninit = SUCCEEDED(hr);
+        IUIAutomation* uia = CreateUiaAutomation();
+
         SelectionConfigSnapshot config = BuildConfig(true);
-        SelectionEngine engine(pUIAutomation_);
+        SelectionEngine engine(uia);
         DWORD endSeq = config.clipboardSequence;
         CONTROLTYPEID endType = uiaControlType_;
         std::atomic<RetrievalStage> stage{RetrievalStage::Idle};
         bool ok = engine.GetSelectedText(hwnd, info, config, ClipboardLockMode::TryOnly, nullptr, &stage, &endSeq,
                                          &endType);
-        SHDBG("sync: hwnd=%p automation=%p ok=%d textLen=%d stage=%s", (void*)hwnd, (void*)pUIAutomation_, (int)ok,
+        SHDBG("sync: hwnd=%p automation=%p ok=%d textLen=%d stage=%s", (void*)hwnd, (void*)uia, (int)ok,
               (int)info.text.size(), StageName(stage.load()));
-        clipboardSequence_ = endSeq;
+        {
+            std::lock_guard<std::mutex> gl(gestureMutex_);
+            clipboardSequence_ = endSeq;
+        }
         uiaControlType_ = endType;
+        if (uia)
+            uia->Release();
+        if (uninit)
+            CoUninitialize();
         return ok;
     }
 
@@ -390,12 +498,15 @@ class SelHook
         if (!fg)
             return false;
         SelectionRequest req;
-        req.sequence = ++sequence_;
+        req.sequence = sequence_.fetch_add(1) + 1;
         req.retrievalHwnd = fg;
         req.detectionType = SelectionDetectType::None;
-        req.mouseDownPos = lastMouseDownPos_;
-        req.mouseUpPos = lastMouseUpPos_;
-        req.previousMouseUpPos = lastLastMouseUpPos_;
+        {
+            std::lock_guard<std::mutex> gl(gestureMutex_);
+            req.mouseDownPos = lastMouseDownPos_;
+            req.mouseUpPos = lastMouseUpPos_;
+            req.previousMouseUpPos = lastLastMouseUpPos_;
+        }
         req.config = BuildConfig(triggeredByUser);
         bool ok = worker_.Enqueue(req);
         SHDBG("request-selection: hwnd=%p user=%d ok=%d", (void*)fg, (int)triggeredByUser, (int)ok);
@@ -405,7 +516,13 @@ class SelHook
     bool WriteClipboard(const std::wstring& text) { return SelectionEngine::TryWriteClipboard(text); }
     bool ReadClipboard(std::wstring& out) { return SelectionEngine::TryReadClipboard(out); }
 
-    const std::string& LastError() const { return lastError_; }
+    /// Copy of the last error, taken under the same lock `SetError` uses. Returning a reference
+    /// let another thread overwrite the string while `sh_last_error`'s caller was reading it.
+    std::string LastError() const
+    {
+        std::lock_guard<std::mutex> lk(configMutex_);
+        return lastError_;
+    }
 
     // ---- called from worker thread ----
     void EmitSelection(const TextSelectionInfo& info)
@@ -457,7 +574,18 @@ class SelHook
             busySinceMs_.store(0);
             thread_ = std::thread(&Worker::ThreadMain, this);
             cvReady_.wait_for(lk, std::chrono::seconds(5), [this] { return ready_ || failed_; });
-            return !failed_;
+            // A timeout is a failure. Returning true here made `Start` report a running engine
+            // whose worker had never initialised COM, so every selection was silently dropped.
+            if (!ready_ || failed_)
+            {
+                stop_ = true;
+                cv_.notify_all();
+                lk.unlock();
+                if (thread_.joinable())
+                    thread_.join();
+                return false;
+            }
+            return true;
         }
 
         void Stop()
@@ -495,17 +623,113 @@ class SelHook
 
         bool Busy() const { return busy_.load(); }
 
+        /// How long a retrieval may run before the watchdog declares the provider hung.
+        ///
+        /// A legitimate retrieval finishes in tens of milliseconds; the clipboard fallback
+        /// (save -> synthesise Ctrl+Insert -> poll 100 ms -> read -> restore) is the slowest
+        /// path and still stays well under this. Anything beyond it is a provider that never
+        /// answered, and waiting for it is what made selection stop working for the rest of
+        /// the session.
+        static constexpr std::chrono::milliseconds WATCHDOG_LIMIT{3000};
+        /// Extra grace before the worker is declared unrecoverable and respawned.
+        static constexpr std::chrono::milliseconds WATCHDOG_GRACE{2000};
+
         /**
-         * Give up on a retrieval that has been running far too long.
+         * Abandon a retrieval that has been running far too long and make the worker usable
+         * again.
          *
-         * A third-party application can leave a UIAutomation call blocked even with the
-         * connection timeout in place, or hold the clipboard open indefinitely. When that
-         * happens `busy_` stays true forever and every later gesture is silently dropped —
-         * the "selection stops working after a while, but open windows still work" symptom.
+         * `busy_` is cleared here rather than waiting for the stuck call to return: a provider
+         * stuck in `AccessibleObjectFromWindow` or a blocked clipboard lock may never return,
+         * and until `busy_` clears every later gesture is dropped — the "selection stops
+         * working, only a restart fixes it" symptom. The engine still holds `stopToken_` and
+         * gives up as soon as it regains control, so the orphaned call cannot deliver a stale
+         * result.
          *
-         * The token makes the engine abandon its own waiting loops; the worker clears `busy_`
-         * when the call finally returns. Calling this repeatedly is harmless.
+         * If even that does not restore service (the COM call is wedged inside the provider and
+         * never returns), `recover()` respawns the worker thread outright.
          */
+        void Watchdog()
+        {
+            if (!busy_.load())
+            {
+                timedOut_.store(false);
+                return;
+            }
+            const long long started = busySinceMs_.load();
+            if (started == 0)
+                return;
+            const long long elapsed = NowMs() - started;
+            if (elapsed < WATCHDOG_LIMIT.count())
+                return;
+
+            // 1) Tell the engine to give up at its next checkpoint.
+            stopToken_.store(true);
+
+            if (elapsed < WATCHDOG_LIMIT.count() + WATCHDOG_GRACE.count())
+            {
+                // 2) Release the gate so the next gesture is accepted. `busy_` is set again by
+                //    the worker when it picks up the queued request, so this only opens the gate
+                //    — it does not claim the in-flight call finished.
+                if (!timedOut_.exchange(true))
+                    busy_.store(false);
+                return;
+            }
+
+            // 3) The provider never returned. Respawn the worker thread.
+            SHDBG("watchdog: retrieval stuck for %lldms, respawning the worker", elapsed);
+            respawnPending_.store(true);
+            stopToken_.store(true);
+            busy_.store(false);
+        }
+
+        /// True when `Watchdog` has already declared the current retrieval hung.
+        bool TimedOut() const { return timedOut_.load(); }
+
+        /// Set by `Watchdog` when the worker thread itself has to be replaced.
+        bool RespawnPending() const { return respawnPending_.load(); }
+
+        /**
+         * Replace the worker thread after a wedged retrieval.
+         *
+         * The old thread is abandoned rather than joined: joining would block the caller on
+         * exactly the call that is never returning, which is the deadlock being fixed. It was
+         * told to stop via `stopToken_` and owns no state the new thread needs; the process keeps
+         * it until exit, which is the same trade the engine already makes for a hung provider.
+         */
+        bool Recover()
+        {
+            if (!respawnPending_.exchange(false))
+                return false;
+            SHDBG("worker: recovering from a wedged retrieval");
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                stop_ = false;
+                failed_ = false;
+                ready_ = false;
+                hasPending_ = false;
+                stopToken_.store(false);
+                busy_.store(false);
+                busySinceMs_.store(0);
+                timedOut_.store(false);
+            }
+            // Build the replacement BEFORE releasing the old handle, so a failure here leaves
+            // the object in a known state instead of a dangling thread.
+            if (thread_.joinable())
+                thread_.detach();
+            thread_ = std::thread(&Worker::ThreadMain, this);
+            recoveredCount_.fetch_add(1);
+            std::unique_lock<std::mutex> lk(m_);
+            cvReady_.wait_for(lk, std::chrono::seconds(5), [this] { return ready_ || failed_; });
+            return ready_ && !failed_;
+        }
+
+        void Health(int32_t* busy, int32_t* timedOut, int32_t* recovered) const
+        {
+            if (busy) *busy = busy_.load() ? 1 : 0;
+            if (timedOut) *timedOut = timedOut_.load() ? 1 : 0;
+            if (recovered) *recovered = recoveredCount_.load();
+        }
+
         void CancelIfRunningTooLong(std::chrono::milliseconds limit)
         {
             if (!busy_.load())
@@ -607,6 +831,7 @@ class SelHook
                 }
                 busySinceMs_.store(0);
                 busy_.store(false);
+                timedOut_.store(false);
                 lk.lock();
             }
             uia->Release();
@@ -623,6 +848,13 @@ class SelHook
         bool stop_ = false;
         bool hasPending_ = false;
         std::atomic<bool> busy_{false};
+        /// Set once `Watchdog` has declared the current retrieval hung. Cleared when a retrieval
+        /// completes normally, so a late recovery does not keep flagging a healthy worker.
+        std::atomic<bool> timedOut_{false};
+        /// Set by `Watchdog` when the thread must be replaced by `Recover`.
+        std::atomic<bool> respawnPending_{false};
+        /// Diagnostic: how many times `Recover` respawned the thread.
+        std::atomic<int32_t> recoveredCount_{0};
         /// When the current retrieval started (steady-clock ms, 0 = idle). Lets the host spot
         /// a retrieval that has been stuck for a long time instead of silently dropping every
         /// later selection.
@@ -640,23 +872,31 @@ class SelHook
     {
         MSG msg = {};
         PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+        InstallHooks();
+        // Signal only AFTER the hooks are installed: `Start` uses this to decide whether the
+        // engine can actually deliver anything.
         SetEvent(readyEvent_);
 
-        mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, &SelHook::MouseProc, nullptr, 0);
-        keyboardHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, &SelHook::KeyboardProc, nullptr, 0);
-        if (!mouseHook_)
-            fprintf(stderr, "[shim] WH_MOUSE_LL install failed: %lu\n", GetLastError());
-        if (!keyboardHook_)
-            fprintf(stderr, "[shim] WH_KEYBOARD_LL install failed: %lu\n", GetLastError());
-
+        HANDLE stop = stopEvent_;
+        if (!stop)
+            return;
+        HANDLE handles[2] = {stop, reinstallEvent_};
         DWORD waitFlags = MWMO_INPUTAVAILABLE;
-        while (true)
+        for (;;)
         {
-            HANDLE stop = stopEvent_;
-            DWORD r = MsgWaitForMultipleObjectsEx(1, &stop, INFINITE, QS_ALLINPUT, waitFlags);
+            DWORD r = MsgWaitForMultipleObjectsEx(reinstallEvent_ ? 2 : 1, handles, INFINITE, QS_ALLINPUT, waitFlags);
             if (r == WAIT_OBJECT_0)
                 break;
-            if (r == WAIT_OBJECT_0 + 1)
+            if (reinstallEvent_ && r == WAIT_OBJECT_0 + 1)
+            {
+                // Reinstall on THIS thread: that is the thread whose message queue the hook
+                // callbacks are delivered to.
+                ResetEvent(reinstallEvent_);
+                InstallHooks();
+                continue;
+            }
+            if (r == WAIT_OBJECT_0 + (reinstallEvent_ ? 2 : 1))
             {
                 BOOL found = PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE);
                 if (found && msg.message == WM_QUIT)
@@ -666,26 +906,83 @@ class SelHook
             }
             break;
         }
-        if (mouseHook_)
+        HHOOK mh = mouseHook_.exchange(nullptr);
+        if (mh)
+            UnhookWindowsHookEx(mh);
+        HHOOK kh = keyboardHook_.exchange(nullptr);
+        if (kh)
+            UnhookWindowsHookEx(kh);
+    }
+
+    /// Install (or reinstall) both low-level hooks.
+    ///
+    /// Called from the hook thread at startup and again by `CheckHooks` after the system has
+    /// silently removed them.
+    void InstallHooks()
+    {
+        HHOOK oldM = mouseHook_.exchange(SetWindowsHookExW(WH_MOUSE_LL, &SelHook::MouseProc, nullptr, 0));
+        if (oldM)
+            UnhookWindowsHookEx(oldM);
+        HHOOK oldK = keyboardHook_.exchange(SetWindowsHookExW(WH_KEYBOARD_LL, &SelHook::KeyboardProc, nullptr, 0));
+        if (oldK)
+            UnhookWindowsHookEx(oldK);
+        if (!mouseHook_.load())
+            fprintf(stderr, "[shim] WH_MOUSE_LL install failed: %lu\n", GetLastError());
+        if (!keyboardHook_.load())
+            fprintf(stderr, "[shim] WH_KEYBOARD_LL install failed: %lu\n", GetLastError());
+        SetError(mouseHook_.load() ? std::string() : std::string("failed to install the mouse hook"));
+    }
+
+    /**
+     * Ask the hook thread to reinstall the hooks if they are gone.
+     *
+     * The install itself MUST happen on the hook thread: a low-level hook delivers its
+     * callbacks to the message queue of the thread that installed it. Installing from the
+     * dispatch thread — which has no message loop — produced a hook that was registered but
+     * whose callbacks were never pumped, so every event was silently lost.
+     *
+     * Windows gives no notification when it removes a hook whose callback exceeded
+     * `LowLevelHooksTimeout`, and `IsRunning()` keeps returning true, so a live pointer position
+     * the hook never reported is the only signal available. A false positive only costs one
+     * cheap reinstall.
+     */
+    void CheckHooks()
+    {
+        if (!running_.load() || !hookThread_.joinable() || !reinstallEvent_)
+            return;
+        POINT now{};
+        if (!GetCursorPos(&now))
+            return;
+        // Compare per axis: adding the deltas would cancel out a diagonal move.
+        const bool moved = now.x != hookSeenPos_.x || now.y != hookSeenPos_.y;
+        if (!moved)
         {
-            UnhookWindowsHookEx(mouseHook_);
-            mouseHook_ = nullptr;
+            hookBlindTicks_ = 0;
+            return;
         }
-        if (keyboardHook_)
-        {
-            UnhookWindowsHookEx(keyboardHook_);
-            keyboardHook_ = nullptr;
-        }
+        if (++hookBlindTicks_ < 3)
+            return;
+        hookBlindTicks_ = 0;
+        hookSeenPos_ = now;
+        SHDBG("hooks: pointer moved to (%ld,%ld) without an event — asking for a reinstall", (long)now.x, (long)now.y);
+        // The hook thread owns the install; this only raises the flag it waits on.
+        SetEvent(reinstallEvent_);
     }
 
     static LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam)
     {
-        SelHook* self = instance_;
+        SelHook* self = instance_.load();
         if (nCode == HC_ACTION && self && self->running_.load())
         {
             MSLLHOOKSTRUCT* mi = (MSLLHOOKSTRUCT*)lParam;
-            // Zero-I/O bookkeeping: any logging here can exceed Windows'
-            // LowLevelHooksTimeout and get the hook silently removed.
+            // This callback must never block. Windows removes a low-level hook silently when
+            // its callback takes longer than LowLevelHooksTimeout (~300 ms) and does not report
+            // it — the hook simply stops firing until the process restarts.
+            //
+            // Everything that can block therefore happens on the dispatch thread:
+            // WindowFromPoint/GetWindowRect/GetForegroundWindow are cross-process window
+            // manager queries that stall while the target application is hung, and they used to
+            // run right here. What is left is atomics and one queue push.
             const char* tag = "other";
             switch (wParam)
             {
@@ -696,7 +993,6 @@ class SelHook
                 case WM_MOUSEHWHEEL: self->statWheel_.fetch_add(1); tag = "wheel"; break;
                 default: break;
             }
-            self->RecordRaw((unsigned)wParam, (unsigned long)mi->time, mi->pt.x, mi->pt.y, tag);
             switch (wParam)
             {
                 case WM_LBUTTONDOWN: self->buttonFlag_.fetch_or(0x01u); break;
@@ -719,36 +1015,26 @@ class SelHook
                 c.mouseData = mi->mouseData;
                 c.timestampMs = mi->time;
                 c.buttonMask = self->buttonFlag_.load();
-                DWORD mod = 0;
-                if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mod |= 0x01;
-                if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mod |= 0x02;
-                if (GetAsyncKeyState(VK_MENU) & 0x8000) mod |= 0x04;
-                c.modifierMask = mod;
-                if (wParam == WM_LBUTTONDOWN || wParam == WM_LBUTTONUP)
-                {
-                    CURSORINFO ci = {sizeof(CURSORINFO)};
-                    if (GetCursorInfo(&ci))
-                        c.cursorHandle = ci.hCursor;
-                    HWND h = WindowFromPoint(mi->pt);
-                    if (!h)
-                        h = GetForegroundWindow();
-                    if (h && GetWindowRect(h, &c.windowRect))
-                    {
-                        c.windowHandler = h;
-                        c.hasWindowRect = true;
-                    }
-                    if (wParam == WM_LBUTTONDOWN)
-                        c.clipboardSequence = GetClipboardSequenceNumber();
-                }
+                // The remaining context (cursors, target window, clipboard sequence, modifiers)
+                // is filled in by HandleMouse on the dispatch thread.
+                size_t tn = 0;
+                for (; tag[tn] && tn < sizeof(c.tag) - 1; ++tn)
+                    c.tag[tn] = tag[tn];
+                c.tag[tn] = 0;
                 self->Enqueue({true, c, {}});
             }
+            // Written only here, read only by `CheckHooks`, to tell a live hook from one the
+            // system has silently removed. Plain stores are enough: this is a heuristic, and a
+            // torn read at worst costs one redundant reinstall.
+            self->hookSeenPos_.x = mi->pt.x;
+            self->hookSeenPos_.y = mi->pt.y;
         }
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
     static LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
     {
-        SelHook* self = instance_;
+        SelHook* self = instance_.load();
         if (nCode == HC_ACTION && self && self->running_.load())
         {
             KBDLLHOOKSTRUCT* ki = (KBDLLHOOKSTRUCT*)lParam;
@@ -779,24 +1065,39 @@ class SelHook
         while (true)
         {
             QueuedEvent ev;
+            bool hasEvent = false;
             {
                 std::unique_lock<std::mutex> lk(queueMutex_);
-                dispatchCv_.wait(lk, [this] { return dispatchStop_.load() || !queue_.empty(); });
-                if (queue_.empty())
+                // Timed wait, not an indefinite one: this thread is also the health monitor. If
+                // the system silently removed the hook there are no events at all, so an
+                // indefinite wait would sleep forever and never notice.
+                dispatchCv_.wait_for(lk, std::chrono::milliseconds(HOOK_CHECK_INTERVAL_MS),
+                                     [this] { return dispatchStop_.load() || !queue_.empty(); });
+                if (!queue_.empty())
                 {
-                    if (dispatchStop_.load())
-                        return;
-                    continue;
+                    ev = std::move(queue_.front());
+                    queue_.pop_front();
+                    hasEvent = true;
                 }
-                ev = std::move(queue_.front());
-                queue_.pop_front();
+                else if (dispatchStop_.load())
+                {
+                    return;
+                }
             }
-            if (ev.isMouse)
-                HandleMouse(ev.mouse);
-            else
-                HandleKey(ev.key);
+            if (hasEvent)
+            {
+                if (ev.isMouse)
+                    HandleMouse(ev.mouse);
+                else
+                    HandleKey(ev.key);
+            }
+            // Cheap and idempotent; re-installs the hooks if the system dropped them.
+            CheckHooks();
         }
     }
+
+    /// How often the dispatch thread verifies the hooks are still installed.
+    static constexpr int64_t HOOK_CHECK_INTERVAL_MS = 1000;
 
     void HandleKey(const KeyCtx& k)
     {
@@ -824,112 +1125,159 @@ class SelHook
         const char* action = nullptr;
         int button = -1;
         int flag = 0;
+        // Snapshot of the gesture positions for the request below. Copied while the lock is
+        // held: `RequestSelection` on the app thread reads the same fields.
+        POINT downPos = {0, 0}, upPos = {0, 0}, lastUpPos = {0, 0};
 
-        switch (m.event)
+        // Everything the hook callback used to do inline happens here, off the hook thread:
+        // these are cross-process window manager queries that block while the target
+        // application is hung, and blocking the callback gets the hook silently removed.
+        if (m.tag[0])
+            RecordRaw((unsigned)m.event, (unsigned long)eventTime, pos.x, pos.y, m.tag);
+        DWORD mod = 0;
+        if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mod |= 0x01;
+        if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mod |= 0x02;
+        if (GetAsyncKeyState(VK_MENU) & 0x8000) mod |= 0x04;
+        MouseCtx ctx = m;
+        ctx.modifierMask = mod;
+        if (m.event == WM_LBUTTONDOWN || m.event == WM_LBUTTONUP)
         {
-            case WM_LBUTTONDOWN:
-                action = "mouse-down";
-                button = 0;
-                lastMouseDownTime_ = eventTime;
-                lastMouseDownPos_ = pos;
-                lastWindowHandler_ = m.windowHandler;
-                lastWindowRect_ = m.windowRect;
-                hasLastWindowRect_ = m.hasWindowRect;
-                SHDBG("down: t=%lu pos=%d,%d hwnd=%p", (unsigned long)eventTime, pos.x, pos.y, (void*)m.windowHandler);
-                if (clipboardEnabled_.load())
-                    mouseDownCursor_ = m.cursorHandle;
-                clipboardSequence_ = m.clipboardSequence;
-                break;
-            case WM_LBUTTONUP:
+            CURSORINFO ci = {sizeof(CURSORINFO)};
+            if (GetCursorInfo(&ci))
+                ctx.cursorHandle = ci.hCursor;
+            HWND h = WindowFromPoint(pos);
+            if (!h)
+                h = GetForegroundWindow();
+            if (h && GetWindowRect(h, &ctx.windowRect))
             {
-                action = "mouse-up";
-                button = 0;
-                DWORD currentTime = eventTime;
-                if (!passiveMode_.load())
-                {
-                    int dx = pos.x - lastMouseDownPos_.x;
-                    int dy = pos.y - lastMouseDownPos_.y;
-                    double dist = sqrt((double)dx * dx + (double)dy * dy);
-                    bool isCurrentValidClick = (currentTime - lastMouseDownTime_) <= DOUBLE_CLICK_TIME_MS;
+                ctx.windowHandler = h;
+                ctx.hasWindowRect = true;
+            }
+            if (m.event == WM_LBUTTONDOWN)
+                ctx.clipboardSequence = GetClipboardSequenceNumber();
+        }
 
-                    if ((currentTime - lastMouseDownTime_) > MAX_DRAG_TIME_MS)
+        {
+            // The gesture state is also read by `RequestSelection` (Ctrl-hold trigger, app
+            // thread) and by `BuildConfig`, so every access goes through this mutex.
+            std::lock_guard<std::mutex> gl(gestureMutex_);
+            switch (ctx.event)
+            {
+                case WM_LBUTTONDOWN:
+                    action = "mouse-down";
+                    button = 0;
+                    lastMouseDownTime_ = eventTime;
+                    lastMouseDownPos_ = pos;
+                    lastWindowHandler_ = ctx.windowHandler;
+                    lastWindowRect_ = ctx.windowRect;
+                    hasLastWindowRect_ = ctx.hasWindowRect;
+                    SHDBG("down: t=%lu pos=%d,%d hwnd=%p", (unsigned long)eventTime, pos.x, pos.y,
+                          (void*)ctx.windowHandler);
+                    if (clipboardEnabled_.load())
+                        mouseDownCursor_ = ctx.cursorHandle;
+                    clipboardSequence_ = ctx.clipboardSequence;
+                    break;
+                case WM_LBUTTONUP:
+                {
+                    action = "mouse-up";
+                    button = 0;
+                    DWORD currentTime = eventTime;
+                    if (!passiveMode_.load())
                     {
-                        shouldDetect = false;
-                        SHDBG("up: reject=time el=%lu cur=%lu down=%lu",
-                              (unsigned long)(currentTime - lastMouseDownTime_), (unsigned long)currentTime,
-                              (unsigned long)lastMouseDownTime_);
-                    }
-                    else if (dist >= MIN_DRAG_DISTANCE)
-                    {
-                        bool sameWin = (m.windowHandler && m.windowHandler == lastWindowHandler_);
-                        bool moved = (m.hasWindowRect && hasLastWindowRect_ && HasWindowMoved(m.windowRect, lastWindowRect_));
-                        SHDBG("up: drag dist=%.1f sameWin=%d moved=%d curHwnd=%p lastHwnd=%p", dist, (int)sameWin, (int)moved,
-                              (void*)m.windowHandler, (void*)lastWindowHandler_);
-                        if (sameWin && !moved)
+                        int dx = pos.x - lastMouseDownPos_.x;
+                        int dy = pos.y - lastMouseDownPos_.y;
+                        double dist = sqrt((double)dx * dx + (double)dy * dy);
+                        bool isCurrentValidClick = (currentTime - lastMouseDownTime_) <= DOUBLE_CLICK_TIME_MS;
+
+                        if ((currentTime - lastMouseDownTime_) > MAX_DRAG_TIME_MS)
                         {
-                            shouldDetect = true;
-                            detection = SelectionDetectType::Drag;
+                            shouldDetect = false;
+                            SHDBG("up: reject=time el=%lu cur=%lu down=%lu",
+                                  (unsigned long)(currentTime - lastMouseDownTime_), (unsigned long)currentTime,
+                                  (unsigned long)lastMouseDownTime_);
                         }
-                    }
-                    else if (isLastValidClick_ && isCurrentValidClick && dist <= DOUBLE_CLICK_MAX_DISTANCE)
-                    {
-                        int ddx = pos.x - lastMouseUpPos_.x;
-                        int ddy = pos.y - lastMouseUpPos_.y;
-                        double d2 = sqrt((double)ddx * ddx + (double)ddy * ddy);
-                        if (d2 <= DOUBLE_CLICK_MAX_DISTANCE &&
-                            (lastMouseDownTime_ - lastMouseUpTime_) <= DOUBLE_CLICK_TIME_MS)
+                        else if (dist >= MIN_DRAG_DISTANCE)
                         {
-                            if (m.windowHandler && m.windowHandler == lastWindowHandler_ &&
-                                !(m.hasWindowRect && hasLastWindowRect_ && HasWindowMoved(m.windowRect, lastWindowRect_)))
+                            bool sameWin = (ctx.windowHandler && ctx.windowHandler == lastWindowHandler_);
+                            bool moved =
+                                (ctx.hasWindowRect && hasLastWindowRect_ && HasWindowMoved(ctx.windowRect, lastWindowRect_));
+                            SHDBG("up: drag dist=%.1f sameWin=%d moved=%d curHwnd=%p lastHwnd=%p", dist, (int)sameWin,
+                                  (int)moved, (void*)ctx.windowHandler, (void*)lastWindowHandler_);
+                            if (sameWin && !moved)
                             {
                                 shouldDetect = true;
-                                detection = SelectionDetectType::DoubleClick;
+                                detection = SelectionDetectType::Drag;
                             }
                         }
-                    }
-                    if (!shouldDetect)
-                    {
-                        bool shift = (m.modifierMask & 0x01) != 0;
-                        bool ctrl = (m.modifierMask & 0x02) != 0;
-                        bool alt = (m.modifierMask & 0x04) != 0;
-                        if (shift && !ctrl && !alt)
+                        else if (isLastValidClick_ && isCurrentValidClick && dist <= DOUBLE_CLICK_MAX_DISTANCE)
                         {
-                            shouldDetect = true;
-                            detection = SelectionDetectType::ShiftClick;
+                            int ddx = pos.x - lastMouseUpPos_.x;
+                            int ddy = pos.y - lastMouseUpPos_.y;
+                            double d2 = sqrt((double)ddx * ddx + (double)ddy * ddy);
+                            if (d2 <= DOUBLE_CLICK_MAX_DISTANCE &&
+                                (lastMouseDownTime_ - lastMouseUpTime_) <= DOUBLE_CLICK_TIME_MS)
+                            {
+                                if (ctx.windowHandler && ctx.windowHandler == lastWindowHandler_ &&
+                                    !(ctx.hasWindowRect && hasLastWindowRect_ &&
+                                      HasWindowMoved(ctx.windowRect, lastWindowRect_)))
+                                {
+                                    shouldDetect = true;
+                                    detection = SelectionDetectType::DoubleClick;
+                                }
+                            }
                         }
+                        if (!shouldDetect)
+                        {
+                            bool shift = (ctx.modifierMask & 0x01) != 0;
+                            bool ctrl = (ctx.modifierMask & 0x02) != 0;
+                            bool alt = (ctx.modifierMask & 0x04) != 0;
+                            if (shift && !ctrl && !alt)
+                            {
+                                shouldDetect = true;
+                                detection = SelectionDetectType::ShiftClick;
+                            }
+                        }
+                        if (shouldDetect && clipboardEnabled_.load())
+                            mouseUpCursor_ = ctx.cursorHandle;
+                        isLastValidClick_ = isCurrentValidClick;
                     }
-                    if (shouldDetect && clipboardEnabled_.load())
-                        mouseUpCursor_ = m.cursorHandle;
-                    isLastValidClick_ = isCurrentValidClick;
+                    lastLastMouseUpPos_ = lastMouseUpPos_;
+                    lastMouseUpTime_ = currentTime;
+                    lastMouseUpPos_ = pos;
+                    break;
                 }
-                lastLastMouseUpPos_ = lastMouseUpPos_;
-                lastMouseUpTime_ = currentTime;
-                lastMouseUpPos_ = pos;
-                break;
+                default:
+                    break;
             }
-            case WM_MOUSEMOVE:
-                action = "mouse-move";
-                button = (m.buttonMask & 0x01) ? 0 : (m.buttonMask & 0x02) ? 2 : (m.buttonMask & 0x04) ? 1 : -1;
-                break;
-            case WM_RBUTTONDOWN: action = "mouse-down"; button = 2; break;
-            case WM_RBUTTONUP: action = "mouse-up"; button = 2; break;
-            case WM_MBUTTONDOWN: action = "mouse-down"; button = 1; break;
-            case WM_MBUTTONUP: action = "mouse-up"; button = 1; break;
-            case WM_XBUTTONDOWN: action = "mouse-down"; button = (HIWORD(m.mouseData) == XBUTTON1) ? 3 : 4; break;
-            case WM_XBUTTONUP: action = "mouse-up"; button = (HIWORD(m.mouseData) == XBUTTON1) ? 3 : 4; break;
-            case WM_MOUSEWHEEL: action = "mouse-wheel"; button = 0; flag = (GET_WHEEL_DELTA_WPARAM(m.mouseData) > 0) ? 1 : -1; break;
-            case WM_MOUSEHWHEEL: action = "mouse-wheel"; button = 1; flag = (GET_WHEEL_DELTA_WPARAM(m.mouseData) > 0) ? 1 : -1; break;
-            default: break;
+            switch (ctx.event)
+            {
+                case WM_MOUSEMOVE:
+                    action = "mouse-move";
+                    button = (ctx.buttonMask & 0x01) ? 0 : (ctx.buttonMask & 0x02) ? 2 : (ctx.buttonMask & 0x04) ? 1 : -1;
+                    break;
+                case WM_RBUTTONDOWN: action = "mouse-down"; button = 2; break;
+                case WM_RBUTTONUP: action = "mouse-up"; button = 2; break;
+                case WM_MBUTTONDOWN: action = "mouse-down"; button = 1; break;
+                case WM_MBUTTONUP: action = "mouse-up"; button = 1; break;
+                case WM_XBUTTONDOWN: action = "mouse-down"; button = (HIWORD(m.mouseData) == XBUTTON1) ? 3 : 4; break;
+                case WM_XBUTTONUP: action = "mouse-up"; button = (HIWORD(m.mouseData) == XBUTTON1) ? 3 : 4; break;
+                case WM_MOUSEWHEEL: action = "mouse-wheel"; button = 0; flag = (GET_WHEEL_DELTA_WPARAM(m.mouseData) > 0) ? 1 : -1; break;
+                case WM_MOUSEHWHEEL: action = "mouse-wheel"; button = 1; flag = (GET_WHEEL_DELTA_WPARAM(m.mouseData) > 0) ? 1 : -1; break;
+                default: break;
+            }
+            downPos = lastMouseDownPos_;
+            upPos = lastMouseUpPos_;
+            lastUpPos = lastLastMouseUpPos_;
         }
 
-        // A retrieval that has been running for far longer than any legitimate one is stuck in
-        // a third-party call. Cancel it so `busy_` can clear and later gestures are accepted
-        // again — otherwise selection silently stops working until the app is restarted.
-        if (worker_.BusyTooLong(std::chrono::seconds(10)))
-        {
-            SHDBG("dispatch: cancelling a stuck retrieval");
-            worker_.CancelIfRunningTooLong(std::chrono::seconds(10));
-        }
+        // A retrieval that has been running far longer than any legitimate one is stuck in a
+        // third-party call. `Watchdog` cancels it AND reopens the gate (`busy_`), because a
+        // provider that never returns would otherwise keep every later gesture dropped — the
+        // "selection stops working, only a restart fixes it" symptom. If the call is wedged for
+        // good, the worker thread itself is respawned.
+        worker_.Watchdog();
+        if (worker_.RespawnPending())
+            worker_.Recover();
 
         if (shouldDetect && !worker_.Busy())
         {
@@ -937,12 +1285,12 @@ class SelHook
             if (fg)
             {
                 SelectionRequest req;
-                req.sequence = ++sequence_;
+                req.sequence = sequence_.fetch_add(1) + 1;
                 req.retrievalHwnd = fg;
                 req.detectionType = detection;
-                req.mouseDownPos = lastMouseDownPos_;
-                req.mouseUpPos = lastMouseUpPos_;
-                req.previousMouseUpPos = lastLastMouseUpPos_;
+                req.mouseDownPos = downPos;
+                req.mouseUpPos = upPos;
+                req.previousMouseUpPos = lastUpPos;
                 req.config = BuildConfig(false);
                 bool ok = worker_.Enqueue(req);
                 SHDBG("dispatch: enqueue detection=%d hwnd=%p ok=%d", (int)detection, (void*)fg, (int)ok);
@@ -986,7 +1334,9 @@ class SelHook
 
     // ---- state ----
   public:
-    static SelHook* instance_;
+    /// The active engine, read from the hook callbacks. Atomic because `sh_create`/`sh_destroy`
+    /// write it on a different thread than the hook procedures that read it.
+    static std::atomic<SelHook*> instance_;
 
   private:
 
@@ -994,6 +1344,9 @@ class SelHook
     /// True while an asynchronous stop is in progress, so a second request does not start a
     /// concurrent teardown of the same threads.
     std::atomic<bool> stopping_{false};
+    /// The helper thread that runs `Stop` for `StopAsync`. A member (not a detached thread) so
+    /// the destructor and a restart can join it instead of freeing the object under it.
+    std::thread stopThread_;
     SSelectionCb onSel_ = nullptr;
     SMouseCb onMouse_ = nullptr;
     SKeyCb onKey_ = nullptr;
@@ -1003,8 +1356,12 @@ class SelHook
     std::thread dispatchThread_;
     HANDLE stopEvent_ = nullptr;
     HANDLE readyEvent_ = nullptr;
-    HHOOK mouseHook_ = nullptr;
-    HHOOK keyboardHook_ = nullptr;
+    /// Signalled by the dispatch thread when it suspects the hooks were removed; the hook
+    /// thread reinstalls them, because it owns the message queue they are pumped from.
+    HANDLE reinstallEvent_ = nullptr;
+    /// Atomic: written by the hook thread after installing the hooks, read by `Start`.
+    std::atomic<HHOOK> mouseHook_{nullptr};
+    std::atomic<HHOOK> keyboardHook_{nullptr};
 
     std::mutex queueMutex_;
     std::condition_variable dispatchCv_;
@@ -1014,6 +1371,11 @@ class SelHook
     Worker worker_;
 
     // gesture state
+    //
+    // Written by the dispatch thread, read by `RequestSelection` (app thread) and
+    // `BuildConfig`. The members are plain values, so every access takes `gestureMutex_`;
+    // without it a Ctrl-triggered request could read a torn POINT or a half-updated sequence.
+    mutable std::mutex gestureMutex_;
     std::atomic<DWORD> buttonFlag_{0};
     POINT lastMouseDownPos_{0, 0};
     DWORD lastMouseDownTime_ = 0;
@@ -1041,11 +1403,15 @@ class SelHook
     std::vector<std::string> ftlIncludeDelay_;
     std::string lastError_;
 
-    IUIAutomation* pUIAutomation_ = nullptr;
     CONTROLTYPEID uiaControlType_ = UIA_WindowControlTypeId;
-    bool comInitialized_ = false;
     std::atomic<bool> syncInFlight_{false};
-    uint64_t sequence_ = 0;
+    /// Last mouse position the hook actually reported. Compared against `GetCursorPos` by
+    /// `CheckHooks` to detect a hook the system removed without telling anyone.
+    POINT hookSeenPos_{0, 0};
+    /// Consecutive `CheckHooks` ticks where the pointer moved but the hook stayed silent.
+    int hookBlindTicks_ = 0;
+    /// Request serial. Written by both the dispatch thread and the app thread (`request_selection`).
+    std::atomic<uint64_t> sequence_{0};
 
   public:
     // ---- zero-I/O diagnostics (safe to touch from the hook callback) ----
@@ -1063,8 +1429,13 @@ class SelHook
     };
 
     /// Record a raw hook event without any I/O. Ring buffer, last 64 events.
+    ///
+    /// The mutex is uncontended in normal use (only a diagnostic dump takes it from another
+    /// thread), and holding it here is what makes the dump a consistent snapshot instead of a
+    /// torn read of an entry being rewritten.
     void RecordRaw(unsigned msg, unsigned long time, long x, long y, const char* tag)
     {
+        std::lock_guard<std::mutex> lk(rawMutex_);
         const uint32_t i = rawCount_.fetch_add(1);
         RawEv* e = &raw_[i % RAW_CAP];
         e->msg = msg;
@@ -1077,12 +1448,25 @@ class SelHook
         e->tag[n] = 0;
     }
 
+    /// Copy the ring buffer under the same lock `RecordRaw` uses.
+    void SnapshotRaw(std::vector<RawEv>& out) const
+    {
+        std::lock_guard<std::mutex> lk(rawMutex_);
+        const uint32_t total = rawCount_.load();
+        const uint32_t start = total > RAW_CAP ? total - RAW_CAP : 0;
+        out.clear();
+        out.reserve(total - start);
+        for (uint32_t i = start; i < total; ++i)
+            out.push_back(raw_[i % RAW_CAP]);
+    }
+
     static constexpr uint32_t RAW_CAP = 64;
     RawEv raw_[RAW_CAP];
+    mutable std::mutex rawMutex_;
     std::atomic<uint32_t> rawCount_{0};
 };
 
-SelHook* SelHook::instance_ = nullptr;
+std::atomic<SelHook*> SelHook::instance_{nullptr};
 
 //============================================================================
 // C ABI
@@ -1093,7 +1477,7 @@ void* sh_create(void)
 {
     SelHook* h = new (std::nothrow) SelHook();
     if (h)
-        SelHook::instance_ = h;
+        SelHook::instance_.store(h);
     return h;
 }
 
@@ -1102,8 +1486,10 @@ void sh_destroy(void* handle)
     SelHook* h = (SelHook*)handle;
     if (!h)
         return;
-    if (SelHook::instance_ == h)
-        SelHook::instance_ = nullptr;
+    SelHook* expected = h;
+    SelHook::instance_.compare_exchange_strong(expected, nullptr);
+    // The destructor joins an in-progress async stop before deleting anything, so a teardown
+    // still running on the helper thread cannot touch freed memory.
     delete h;
 }
 
@@ -1236,9 +1622,14 @@ const char* sh_read_clipboard(void* handle)
 const char* sh_last_error(void* handle)
 {
     SelHook* h = (SelHook*)handle;
-    if (h)
-        return h->LastError().c_str();
-    return "invalid handle";
+    if (!h)
+        return "invalid handle";
+    // `LastError()` returns a copy; keep it in thread-local storage so the pointer stays valid
+    // until this thread's next call. Returning a reference to the member let another thread
+    // overwrite the string while the caller was still reading it.
+    static thread_local std::string s;
+    s = h->LastError();
+    return s.c_str();
 }
 
 void sh_stats(void* handle, int32_t* down, int32_t* up, int32_t* move, int32_t* wheel)
@@ -1252,17 +1643,37 @@ void sh_stats(void* handle, int32_t* down, int32_t* up, int32_t* move, int32_t* 
     if (wheel) *wheel = h->statWheel_.load();
 }
 
+void sh_worker_health(void* handle, int32_t* busy, int32_t* timedOut, int32_t* recovered)
+{
+    SelHook* h = (SelHook*)handle;
+    if (!h)
+    {
+        if (busy) *busy = 0;
+        if (timedOut) *timedOut = 0;
+        if (recovered) *recovered = 0;
+        return;
+    }
+    h->WorkerHealth(busy, timedOut, recovered);
+}
+
+int32_t sh_reinstall_hooks(void* handle)
+{
+    SelHook* h = (SelHook*)handle;
+    if (!h)
+        return 0;
+    return h->ReinstallHooks();
+}
+
 int32_t sh_dump_events(void* handle, char* buf, int32_t buflen)
 {
     SelHook* h = (SelHook*)handle;
     if (!h || !buf || buflen <= 0)
         return 0;
-    const uint32_t total = h->rawCount_.load();
-    const uint32_t start = total > SelHook::RAW_CAP ? total - SelHook::RAW_CAP : 0;
+    std::vector<SelHook::RawEv> events;
+    h->SnapshotRaw(events);
     int32_t used = 0;
-    for (uint32_t i = start; i < total; ++i)
+    for (const SelHook::RawEv& e : events)
     {
-        const SelHook::RawEv& e = h->raw_[i % SelHook::RAW_CAP];
         int n = snprintf(buf + used, (size_t)(buflen - used), "%s@%lu(%ld,%ld) ", e.tag, e.time, e.x, e.y);
         if (n < 0 || n >= buflen - used)
             break;

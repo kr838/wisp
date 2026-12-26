@@ -28,6 +28,7 @@
 //! asynchronously and the stale value misplaces the toolbar.
 
 mod ai;
+mod ai_body;
 mod chat;
 mod panel_size;
 mod panels;
@@ -46,6 +47,7 @@ use tauri::{
     AppHandle, Emitter, Listener, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_autostart::ManagerExt as _;
 
 /// Everything one open result panel needs to know.
 #[derive(Clone, serde::Serialize)]
@@ -56,7 +58,13 @@ struct PendingAction {
     program_name: String,
     #[serde(rename = "systemPrompt")]
     system_prompt: String,
+    /// Full provider snapshot — API key included. Kept in the backend only: it must NEVER be
+    /// serialized into the webview, where Markdown from a model is rendered. The page only
+    /// needs to know whether a provider exists, which is what `has_provider` reports.
+    #[serde(skip_serializing)]
     provider: Option<Value>,
+    #[serde(rename = "hasProvider")]
+    has_provider: bool,
     #[serde(rename = "modelName")]
     model_name: String,
     #[serde(rename = "thinkingLevel")]
@@ -150,6 +158,9 @@ impl Default for State {
 static PREVIEW: AtomicBool = AtomicBool::new(false);
 
 fn hook_config(s: &store::Settings) -> selection::HookConfig {
+    // Every settings change funnels through here before reaching the engine, which makes it the
+    // one reliable place to update the lock-free copy the keyboard callback reads.
+    publish_trigger_mode(s);
     selection::HookConfig {
         trigger_mode: Some(s.trigger_mode.clone()),
         filter_mode: Some(s.filter_mode.clone()),
@@ -334,7 +345,6 @@ fn ui_prefs() -> Value {
         "theme": resolve_ui_theme(&s),
         "material": s.material,
         "glassOpacity": s.glass_opacity,
-        "compact": s.compact,
     })
 }
 
@@ -350,12 +360,73 @@ fn debug_log(message: String) {
 
 #[tauri::command]
 fn app_info() -> Value {
+    let health = selection::worker_health();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "name": "Wisp",
         "hookRunning": selection::is_running(),
+        // `hookRunning` alone cannot tell a working engine from a wedged one, so the About page
+        // also reports the worker's own view of its health.
+        "worker": health,
         "userDataPath": store::path().to_string_lossy(),
+        // Set only when this run found an unreadable settings file and moved it aside. The About
+        // page turns it into a notice, so a silent reset of every provider and API key cannot
+        // happen without the user being told.
+        "corruptBackup": store::corrupt_backup(),
     })
+}
+
+/// Repair the selection engine without restarting the app.
+///
+/// Windows removes a low-level hook whose callback takes too long and does not report it. The
+/// engine now detects that itself, but a user who just saw selection stop working should not
+/// have to wait for a heuristic — this reinstalls the hooks on demand.
+///
+/// Async because the request crosses to the hook thread and waits briefly for it; a synchronous
+/// command would do that on the webview IPC thread and stutter the UI.
+#[tauri::command]
+async fn repair_hooks() -> Value {
+    let ok = selection::reinstall_hooks();
+    crate::dlogf!("[app] repair_hooks -> {ok}");
+    json!({ "ok": ok, "hookRunning": selection::is_running() })
+}
+
+/// Whether Wisp is registered to start when the user logs in.
+///
+/// Read from the OS rather than from `settings.json`: the login entry is owned by Windows, so the
+/// user can also disable it from Task Manager's startup tab. Reporting the stored preference
+/// would then claim it is on while Windows no longer starts it.
+#[tauri::command]
+fn autostart_get(app: AppHandle) -> Value {
+    match app.autolaunch().is_enabled() {
+        Ok(on) => json!({ "ok": true, "enabled": on }),
+        Err(e) => {
+            crate::dlogf!("[app] autostart_get failed: {e}");
+            json!({ "ok": false, "enabled": false, "error": e.to_string() })
+        }
+    }
+}
+
+/// Enable or disable launching Wisp at login.
+#[tauri::command]
+async fn autostart_set(app: AppHandle, enabled: bool) -> Value {
+    let manager = app.autolaunch();
+    let result = if enabled { manager.enable() } else { manager.disable() };
+    match result {
+        Ok(()) => {
+            crate::dlogf!("[app] autostart set to {enabled}");
+            // Report the state the OS actually has now, not what was requested: on a managed
+            // machine a policy can block the write and this is where that shows up.
+            match manager.is_enabled() {
+                Ok(actual) => json!({ "ok": true, "enabled": actual }),
+                Err(_) => json!({ "ok": true, "enabled": enabled }),
+            }
+        }
+        Err(e) => {
+            crate::dlogf!("[app] autostart_set({enabled}) failed: {e}");
+            json!({ "ok": false, "error": e.to_string() })
+        }
+    }
 }
 
 /// Save a settings patch and apply its side effects.
@@ -368,9 +439,15 @@ fn app_info() -> Value {
 async fn settings_set(app: AppHandle, patch: Value) -> Value {
     let prev = store::load();
     let next = store::merge(&patch);
+    let mut start_error: Option<String> = None;
     if prev.enabled != next.enabled {
         if next.enabled {
-            let _ = selection::start(&hook_config(&next));
+            // Record why the engine refused to start. Previously this error was dropped, so the
+            // switch stayed on (and the tray stayed ticked) while selection did nothing at all —
+            // the only clue was the 关于 tab, which no ordinary user opens to diagnose this.
+            if let Err(e) = selection::start(&hook_config(&next)) {
+                start_error = Some(e);
+            }
         } else {
             // Never block here: this command runs on the UI thread (the tray item calls it),
             // and a blocking teardown was what made the tray stop responding after disabling.
@@ -380,8 +457,24 @@ async fn settings_set(app: AppHandle, patch: Value) -> Value {
         selection::apply_config(&hook_config(&next));
     }
     update_tray(&app, &next);
-    // Material / tint changes are native, so they must be pushed to the live windows.
-    apply_material_all(&app);
+    // Re-applying the material is not free: it clears and re-sets the DWM backdrop on every open
+    // window, and the settings window auto-saves on a 400 ms debounce — so typing an API key used
+    // to tear down and rebuild every panel's surface a few times per second. Only touch the
+    // native layer when something that affects it actually changed.
+    let appearance_changed = prev.material != next.material
+        || prev.material_dark != next.material_dark
+        || (prev.glass_opacity - next.glass_opacity).abs() > f64::EPSILON;
+    if !appearance_changed {
+        broadcast_settings_changed(&app, &next);
+        let mut out = settings_json(&next);
+        if let Some(err) = start_error {
+            crate::dlogf!("[app] selection engine failed to start: {err}");
+            out["hookError"] = json!(err);
+        }
+        out["hookRunning"] = json!(selection::is_running());
+        return out;
+    }
+    let material_ok = apply_material_all(&app);
     // The text colours live in the webviews, which only read `ui_prefs` when they open.
     // Switching theme in the settings window used to repaint the native backdrop while every
     // already-open result window kept its old text colour — white text on a light surface (or
@@ -391,24 +484,49 @@ async fn settings_set(app: AppHandle, patch: Value) -> Value {
         "theme": resolve_ui_theme(&next),
         "material": next.material,
         "glassOpacity": next.glass_opacity,
+        // Toggling a setting is what used to repair a lost backdrop; report the outcome so the
+        // page can paint its own surface if this attempt failed too.
+        "noMaterial": !material_ok,
     });
     crate::dlogf!("[app] appearance changed: {appearance}");
-    let _ = app.emit_to("toolbar", "ui-theme", appearance.clone());
-    for (label, _) in app.webview_windows() {
-        if label.starts_with("action-") {
-            let _ = app.emit_to(&label, "ui-theme", appearance.clone());
-        }
+    broadcast_appearance(&app, &appearance);
+    broadcast_settings_changed(&app, &next);
+    let mut out = settings_json(&next);
+    // The switch must be able to roll back when the engine refused to start, or the user sees
+    // 「已启用」 while nothing works.
+    if let Some(err) = start_error {
+        crate::dlogf!("[app] selection engine failed to start: {err}");
+        out["hookError"] = json!(err);
     }
-    let _ = app.emit("settings-changed", settings_json(&next));
-    settings_json(&next)
+    out["hookRunning"] = json!(selection::is_running());
+    out
 }
 
+/// Announce a settings change to the windows that care, with the provider secrets stripped.
+///
+/// `settings_json` carries every provider's `apiKey` in plaintext, and this used to be sent with a
+/// blanket `app.emit`, i.e. to the toolbar and to every open result window as well. Those windows
+/// have no use for the payload — the toolbar only uses the event as a "re-read your state" trigger
+/// — so the keys were being handed to webviews that were designed to never see them (`PendingAction`
+/// even marks `provider` as `skip_serializing` for that reason). Only the settings window, which
+/// renders the providers, gets the full object.
+fn broadcast_settings_changed(app: &AppHandle, s: &store::Settings) {
+    let full = settings_json(s);
+    let _ = app.emit_to("settings", "settings-changed", full);
+    let _ = app.emit_to("toolbar", "settings-changed", json!({}));
+}
+
+/// Restore the shipped defaults.
+///
+/// `async` for the same reason as `settings_set`: starting the selection engine can wait up to
+/// three seconds on its ready event and join a stop thread, and doing that on the IPC thread
+/// freezes every window. An async command runs off it.
 #[tauri::command]
-fn settings_reset(app: AppHandle) -> Value {
+async fn settings_reset(app: AppHandle) -> Value {
     let s = store::reset();
     let _ = selection::start(&hook_config(&s));
     update_tray(&app, &s);
-    let _ = app.emit("settings-changed", settings_json(&s));
+    broadcast_settings_changed(&app, &s);
     settings_json(&s)
 }
 
@@ -427,9 +545,42 @@ async fn open_settings(app: AppHandle) {
     show_settings(&app);
 }
 
+/// Open a link in the user's browser.
+///
+/// The scheme is checked here, not only in the page. The frontend filters Markdown links, but this
+/// command is reachable from any webview in the app, and the only untrusted input in the whole
+/// product is the model's text. Without the check a reply could reach `file:`, a custom protocol
+/// handler, or a `ms-settings:` page. Only the three schemes a chat answer legitimately needs pass.
 #[tauri::command]
-fn open_external(app: AppHandle, url: String) {
-    let _ = app.opener().open_url(url, None::<&str>);
+fn open_external(app: AppHandle, url: String) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let allowed = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:");
+    if !allowed {
+        crate::dlogf!(
+            "[app] open_external refused a non-web URL: {}",
+            &url[..url.len().min(80)]
+        );
+        return false;
+    }
+    app.opener().open_url(url, None::<&str>).is_ok()
+}
+
+/// Open the folder that holds the settings file, in Explorer.
+///
+/// A dedicated command instead of letting the page pass a `file://` URL to `open_external`: the
+/// path comes from the backend, so no window can ask the OS to open an arbitrary local path.
+#[tauri::command]
+fn open_config_folder(app: AppHandle) -> bool {
+    let file = store::path();
+    match app.opener().reveal_items_in_dir([file]) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::dlogf!("[app] reveal config folder failed: {e}");
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -465,17 +616,26 @@ fn toolbar_get_state() -> Value {
         // here made the toolbar keep light-coloured text on a dark surface whenever the
         // material followed the system.
         "theme": resolve_ui_theme(&s),
-        "compact": s.compact,
         "hasProvider": prov.is_some(),
         "thinkingLevel": level,
     })
 }
 
 /// Copy the selection to the clipboard (the toolbar's local "复制" action).
+///
+/// Returns whether the clipboard was actually written. The write can fail when another program
+/// holds it open (Office, remote desktop, clipboard managers), and hiding the toolbar regardless
+/// made that indistinguishable from success: the user pasted and got stale contents. The toolbar
+/// keeps itself visible and says so when this returns false.
 #[tauri::command]
-fn toolbar_copy(app: AppHandle, text: String) {
-    selection::write_clipboard(&text);
-    hide_toolbar(&app);
+fn toolbar_copy(app: AppHandle, text: String) -> bool {
+    let ok = selection::write_clipboard(&text);
+    if ok {
+        hide_toolbar(&app);
+    } else {
+        crate::dlogf!("[toolbar] clipboard write failed (busy?)");
+    }
+    ok
 }
 
 /// Pick the provider for an action and report whether AI can run at all.
@@ -496,6 +656,9 @@ fn new_panel(app: &AppHandle, pending: PendingAction) -> Result<String, String> 
     let label = format!("action-{n}");
     let mut p = pending.clone();
     p.window_label = label.clone();
+    // Single funnel for every panel (action click and the two selftests), so the page-facing
+    // flag is derived once, here, from the snapshot that stays in the backend.
+    p.has_provider = p.provider.is_some();
 
     {
         let st = app.state::<State>();
@@ -557,14 +720,27 @@ async fn run_action(app: AppHandle, action_id: String) -> Value {
     // Local actions never call a model, so they must not require one. They are recognised by
     // their fixed id — there is no action-type field any more.
     if action.id == store::LOCAL_COPY {
-        selection::write_clipboard(&sel.text);
+        // Report the write honestly: a busy clipboard is a real failure the user must see.
+        if !selection::write_clipboard(&sel.text) {
+            return json!({ "ok": false, "error": "复制失败：剪贴板被其他程序占用，请重试" });
+        }
         hide_toolbar(&app);
         return json!({ "ok": true, "local": true });
     }
     if action.id == store::LOCAL_SEARCH {
         let q = urlencode(&sel.text);
+        // `replace` on a URL without `{query}` is a no-op, so the browser used to open the bare
+        // homepage and the selected text was silently dropped. Say so instead.
+        if !s.search_url.contains("{query}") {
+            return json!({
+                "ok": false,
+                "error": "搜索地址缺少 {query} 占位符，请在「动作 → 搜索」里补上"
+            });
+        }
         let url = s.search_url.replace("{query}", &q);
-        let _ = app.opener().open_url(url, None::<&str>);
+        if app.opener().open_url(url, None::<&str>).is_err() {
+            return json!({ "ok": false, "error": "无法打开浏览器" });
+        }
         hide_toolbar(&app);
         return json!({ "ok": true, "local": true });
     }
@@ -589,18 +765,25 @@ async fn run_action(app: AppHandle, action_id: String) -> Value {
         system_prompt: ai::system_prompt(&action.prompt),
         model_name: provider.as_ref().map(|p| p.model.clone()).unwrap_or_default(),
         provider: provider.as_ref().map(|p| serde_json::to_value(p).unwrap_or(json!({}))),
+        has_provider: false,
         thinking_level: level,
         thinking_supported: supported,
         window_label: String::new(),
     };
 
-    hide_toolbar(&app);
+    // Create the window FIRST, hide the toolbar only once it exists. Hiding first meant a failed
+    // window creation reported its error into a toolbar that had already been hidden — the user
+    // clicked an action and saw absolutely nothing.
     match new_panel(&app, pending) {
         Ok(label) => {
+            hide_toolbar(&app);
             crate::dlogf!("[app] run_action {} -> panel {label}", action_id);
             json!({ "ok": true, "windowLabel": label })
         }
-        Err(e) => json!({ "ok": false, "error": e }),
+        Err(e) => {
+            crate::dlogf!("[app] run_action {action_id} failed to open a panel: {e}");
+            json!({ "ok": false, "error": e })
+        }
     }
 }
 
@@ -625,18 +808,23 @@ fn action_close(window: WebviewWindow) {
 #[tauri::command]
 fn action_stop(window: WebviewWindow, app: AppHandle) {
     let label = window.label().to_string();
-    {
+    let stopped = {
         let st = app.state::<State>();
         let mut panels = st.panels.lock().unwrap();
-        panels.conv.stop(&label);
+        panels.conv.stop(&label)
+    };
+    // Only report an abort if a turn was actually stopped. Emitting unconditionally meant a stop
+    // racing a failing stream overwrote the just-arrived error with 「已停止。」, so the user never
+    // saw why the answer had stopped.
+    if stopped {
+        let _ = app.emit_to(&label, "action-aborted", ());
     }
-    let _ = app.emit_to(&label, "action-aborted", ());
 }
 
 #[tauri::command]
 fn action_run(window: WebviewWindow, app: AppHandle) {
     let label = window.label().to_string();
-    let (provider, level, generation, messages) = {
+    let (provider, level, turn) = {
         let st = app.state::<State>();
         let mut panels = st.panels.lock().unwrap();
         let Some(meta) = panels.meta.get(&label) else {
@@ -650,18 +838,24 @@ fn action_run(window: WebviewWindow, app: AppHandle) {
             return;
         };
         let level = meta.level();
+        let streaming = panels.conv.is_streaming(&label);
         // `begin` replays the first turn from the initial messages, so pressing 重试 after a
         // failure sends the original request once instead of appending it again.
-        match panels.conv.begin(&label) {
-            Some((generation, messages)) => (prov, level, generation, messages),
-            None => {
+        match (streaming, panels.conv.begin(&label)) {
+            (false, Some(turn)) => (prov, level, turn),
+            (true, _) => {
+                drop(panels);
+                let _ = app.emit_to(&label, "action-error", "正在生成，请先停止");
+                return;
+            }
+            (false, None) => {
                 drop(panels);
                 let _ = app.emit_to(&label, "action-error", "窗口状态丢失，请关闭后重试");
                 return;
             }
         }
     };
-    stream_panel(&app, &label, provider, level, generation, messages);
+    stream_panel(&app, &label, provider, level, turn);
 }
 
 /// Stream the panel's current conversation.
@@ -678,9 +872,14 @@ fn stream_panel(
     label: &str,
     provider: store::Provider,
     level: String,
-    generation: u64,
-    messages: Vec<ai::ChatMessage>,
+    turn: panels::Turn,
 ) {
+    let generation = turn.generation;
+    let messages = turn.messages;
+    let cancel = turn.cancel;
+    // Kept separately so the completion path can tell "the user pressed 停止" (already reported
+    // to the page by `action_stop` as `action-aborted`) apart from a genuine request failure.
+    let cancel_flag = cancel.clone();
     crate::dlogf!("[app] stream {label} model={} level={} turns={}", provider.model, level, messages.len());
 
     let app2 = app.clone();
@@ -690,11 +889,20 @@ fn stream_panel(
         let label_chunk = label_owned.clone();
         let app_reason = app2.clone();
         let label_reason = label_owned.clone();
+        // `chat_stream` returns Err("已停止") and drops its own accumulator when the user stops,
+        // so the text that was already shown on screen has to be kept here. Without this the
+        // stopped turn was rolled fully back in the history, and a follow-up then referred to
+        // an answer the model had never seen.
+        let partial = std::sync::Arc::new(Mutex::new(String::new()));
+        let partial_chunk = partial.clone();
         let res = ai::chat_stream(
             &provider,
             &messages,
             &level,
-            move |t| {
+            Some(cancel),            move |t| {
+                if let Ok(mut s) = partial_chunk.lock() {
+                    s.push_str(t);
+                }
                 let _ = app_chunk.emit_to(&label_chunk, "action-chunk", t.to_string());
             },
             move |t| {
@@ -707,12 +915,36 @@ fn stream_panel(
         let mut panels = st.panels.lock().unwrap();
         match res {
             Ok(out) if !out.text.trim().is_empty() => {
-                crate::dlogf!("[app] stream done {label_owned} textLen={}", out.text.chars().count());
+                crate::dlogf!(
+                    "[app] stream done {label_owned} textLen={} truncated={}",
+                    out.text.chars().count(),
+                    out.truncated
+                );
                 // `finish` refuses a superseded generation, so a stopped turn cannot append
                 // its answer after the user moved on.
                 if panels.conv.finish(&label_owned, generation, &out.text) {
                     drop(panels);
-                    let _ = app2.emit_to(&label_owned, "action-done", out.text);
+                    // The payload is an object now: `truncated` has to reach the UI, because a
+                    // reply cut off at the token limit is otherwise indistinguishable from a
+                    // complete one.
+                    let _ = app2.emit_to(
+                        &label_owned,
+                        "action-done",
+                        json!({ "text": out.text, "truncated": out.truncated }),
+                    );
+                } else {
+                    // Superseded, but text arrived anyway (a non-streaming gateway that ignored
+                    // the cancel flag, or a stop racing the last chunk). Keep what the user can
+                    // see in the conversation — the error path does the same thing, and skipping
+                    // it here made the UI claim 「已保留为上下文」 while the history had nothing.
+                    drop(panels);
+                    if !out.text.trim().is_empty() {
+                        let st = app2.state::<State>();
+                        let mut panels = st.panels.lock().unwrap();
+                        panels
+                            .conv
+                            .commit_partial(&label_owned, generation, &out.text);
+                    }
                 }
             }
             Ok(_) => {
@@ -722,9 +954,23 @@ fn stream_panel(
             }
             Err(e) => {
                 crate::dlogf!("[app] stream error {label_owned}: {e}");
-                panels.conv.fail(&label_owned, generation);
+                let shown = partial.lock().map(|s| s.clone()).unwrap_or_default();
+                // A stopped turn rolled the history back provisionally; keep the visible part
+                // as a real assistant message so the follow-up has the context the user sees.
+                // `commit_partial` only accepts the generation that was actually stopped, so an
+                // ordinary failure still rolls back (and a retry does not duplicate a question).
+                if !panels.conv.commit_partial(&label_owned, generation, &shown) {
+                    panels.conv.fail(&label_owned, generation);
+                }
                 drop(panels);
-                let _ = app2.emit_to(&label_owned, "action-error", e);
+                // A user-initiated stop is reported by `action_stop` as `action-aborted`. Sending
+                // `action-error` too made the window show a red failure line seconds after the
+                // user saw "已停止", and re-enable 重试 for an answer they chose to end.
+                if cancel_flag.load(Ordering::SeqCst) {
+                    crate::dlogf!("[app] stream cancelled {label_owned} (not reporting an error)");
+                } else {
+                    let _ = app2.emit_to(&label_owned, "action-error", e);
+                }
             }
         }
     });
@@ -739,7 +985,7 @@ fn action_ask(window: WebviewWindow, app: AppHandle, text: String) -> Value {
         return json!({ "ok": false, "error": "内容为空" });
     }
 
-    let (provider, level, generation, messages) = {
+    let (provider, level, turn) = {
         let st = app.state::<State>();
         let mut panels = st.panels.lock().unwrap();
         let Some(meta) = panels.meta.get(&label) else {
@@ -749,15 +995,18 @@ fn action_ask(window: WebviewWindow, app: AppHandle, text: String) -> Value {
             return json!({ "ok": false, "error": "未配置 AI 模型" });
         };
         let level = meta.level();
+        if panels.conv.is_streaming(&label) {
+            return json!({ "ok": false, "error": "正在生成，请先停止" });
+        }
         match panels.conv.ask(&label, &text) {
             // `ask` appends the question and starts the turn; `fail` pops it again on error.
-            Some((generation, messages)) => (prov, level, generation, messages),
+            Some(turn) => (prov, level, turn),
             None => return json!({ "ok": false, "error": "窗口状态丢失，请关闭后重试" }),
         }
     };
 
     let _ = app.emit_to(&label, "action-turn", json!({ "user": text }));
-    stream_panel(&app, &label, provider, level, generation, messages);
+    stream_panel(&app, &label, provider, level, turn);
     json!({ "ok": true })
 }
 
@@ -812,6 +1061,11 @@ fn build_toolbar(app: &AppHandle) {
 /// to come from the OS. Rounding the window itself (rather than drawing a rounded pill
 /// inside a rectangular window) is what prevents the "rounded card floating in a translucent
 /// rectangle" look: the acrylic region then *is* the surface.
+/// Apply the configured backdrop material to one window.
+///
+/// The return value of `window_vibrancy`'s helpers says only whether the *platform* supports the
+/// effect — `DwmSetWindowAttribute`'s own result is discarded inside the crate. Use
+/// `dwm_backdrop_present` to find out whether this window really has a backdrop.
 fn apply_material(w: &WebviewWindow, s: &store::Settings) {
     use window_vibrancy::{apply_acrylic, apply_mica, apply_tabbed, clear_acrylic, clear_mica};
 
@@ -824,17 +1078,22 @@ fn apply_material(w: &WebviewWindow, s: &store::Settings) {
         "light" => Some(false),
         _ => None,
     };
+    // Acrylic needs an explicit tint, so one is chosen once and shared by both acrylic paths:
+    // the explicit "acrylic" material and the Mica-on-Windows-10 fallback. The fallback used to
+    // hard-code the light tint, which turned a dark panel into a washed-out grey — the pages paint
+    // semi-transparent dark backgrounds, so a light tint behind them loses all contrast.
+    let is_dark = dark.unwrap_or_else(window_theme_is_dark);
+    let acrylic_tint = if is_dark { (28, 28, 30, 150) } else { (246, 247, 252, 150) };
 
     // Clear the previous backdrop first so switching materials cannot stack two of them.
     let _ = clear_mica(w);
     let _ = clear_acrylic(w);
 
     match s.material.as_str() {
+        // "none" is an explicit choice: no backdrop, and the page paints its own surface.
         "none" => {}
         "acrylic" => {
-            // Acrylic needs an explicit tint; pick one that matches the requested variant.
-            let tint = if dark.unwrap_or(false) { (28, 28, 30, 150) } else { (246, 247, 252, 150) };
-            let _ = apply_acrylic(w, Some(tint));
+            let _ = apply_acrylic(w, Some(acrylic_tint));
         }
         "mica_alt" => {
             let _ = apply_tabbed(w, dark);
@@ -843,23 +1102,83 @@ fn apply_material(w: &WebviewWindow, s: &store::Settings) {
         _ => {
             if apply_mica(w, dark).is_err() {
                 // Windows 10 has no Mica; acrylic is the closest available fallback.
-                let _ = apply_acrylic(w, Some((246, 247, 252, 150)));
+                let _ = apply_acrylic(w, Some(acrylic_tint));
             }
         }
     }
     round_window_corners(w);
 }
 
-/// Re-apply the material to every window that uses one. Called at startup and whenever the
-/// material settings change, so the switch is live rather than requiring a restart.
-fn apply_material_all(app: &AppHandle) {
+/// Re-apply the material to every window that uses one.
+///
+/// Returns false when a window ended up without the backdrop it asked for, decided by reading
+/// DWM's state back (the setter's return value only reports platform support). The windows are
+/// transparent by design, so a missing backdrop leaves the desktop showing through — the page
+/// has to paint its own surface instead (see `restore_appearance`).
+fn apply_material_all(app: &AppHandle) -> bool {
     let s = store::load();
+    let mut all_ok = true;
     for (_, w) in app.webview_windows() {
         let label = w.label();
-        if label == "toolbar" || label.starts_with("action") {
-            apply_material(&w, &s);
+        if label != "toolbar" && !label.starts_with("action") {
+            continue;
+        }
+        apply_material(&w, &s);
+        // "none" is an explicit choice with no backdrop to verify.
+        if s.material == "none" {
+            continue;
+        }
+        match dwm_backdrop_present(&w) {
+            // Backdrop requested but DWM reports none: it was dropped, and the page must paint.
+            Some(false) => {
+                crate::dlogf!("[app] backdrop missing for {label} (material={})", s.material);
+                all_ok = false;
+            }
+            // None = the attribute is unsupported here (Windows 10); nothing to conclude.
+            _ => {}
         }
     }
+    all_ok
+}
+
+/// Whether DWM currently reports a system backdrop for this window.
+///
+/// `window_vibrancy` ignores `DwmSetWindowAttribute`'s return value and only reports whether the
+/// *platform* supports the effect, so its `Ok` says nothing about this window. Reading the
+/// attribute back is the only way to tell that Windows dropped the backdrop — which it does for
+/// windows that stay open across a lock/unlock cycle.
+///
+/// Returns `None` when the attribute cannot be queried at all (pre-Windows 11, where the whole
+/// notion does not apply), so callers do not mistake "unsupported" for "lost".
+fn dwm_backdrop_present(w: &WebviewWindow) -> Option<bool> {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: isize,
+            attr: u32,
+            value: *mut core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    /// `DWMSBT_NONE` — no backdrop is composited behind this window.
+    const DWMSBT_NONE: i32 = 1;
+
+    let handle = w.hwnd().ok()?;
+    let mut kind: i32 = 0;
+    let rc = unsafe {
+        DwmGetWindowAttribute(
+            handle.0 as isize,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &mut kind as *mut i32 as *mut core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if rc != 0 {
+        // The attribute does not exist here (Windows 10); not evidence of a lost backdrop.
+        return None;
+    }
+    Some(kind != DWMSBT_NONE)
 }
 
 /// Ask DWM to round the window corners (Windows 11). Ignored on Windows 10.
@@ -890,6 +1209,38 @@ fn round_window_corners(w: &WebviewWindow) {
 const RESIZE_SETTLE_MS: u64 = 450;
 
 /// Debounce a resize, then remember it if it is a real change.
+/// Whether this window has been snapped to a screen edge or region.
+///
+/// A snapped window passes `is_maximized` and every sanity bound, so it used to be recorded as
+/// "the size the user chose" — after one Win+Left, every later panel opened as a narrow half-width
+/// window. Windows snapping leaves the window flush against an edge or corner of the monitor's
+/// work area, which is what distinguishes it from a size the user dragged to.
+fn is_snapped(window: &tauri::Window) -> bool {
+    let (Ok(pos), Ok(size), Ok(Some(mon))) =
+        (window.outer_position(), window.outer_size(), window.current_monitor())
+    else {
+        return false;
+    };
+    let wa = mon.work_area();
+    // Tolerance absorbs the invisible resize border and DPI rounding; 3 logical pixels is well
+    // below any real drag.
+    let tol = (3.0 * mon.scale_factor()) as i32;
+    let left = pos.x - wa.position.x;
+    let top = pos.y - wa.position.y;
+    let right = (wa.position.x + wa.size.width as i32) - (pos.x + size.width as i32);
+    let bottom = (wa.position.y + wa.size.height as i32) - (pos.y + size.height as i32);
+    let flush_l = left.abs() <= tol;
+    let flush_r = right.abs() <= tol;
+    let flush_t = top.abs() <= tol;
+    let flush_b = bottom.abs() <= tol;
+    // Flush on a horizontal edge with roughly half or a third of the width is a left/right snap;
+    // flush on a vertical edge the same way is a top/bottom snap. A corner (two flush edges) is a
+    // quarter snap. A merely centred small window is none of these.
+    let half_w = (size.width as f64) > 0.3 * wa.size.width as f64 && (size.width as f64) < 0.7 * wa.size.width as f64;
+    let half_h = (size.height as f64) > 0.3 * wa.size.height as f64 && (size.height as f64) < 0.7 * wa.size.height as f64;
+    (flush_l || flush_r) && half_w || (flush_t || flush_b) && half_h
+}
+
 fn remember_panel_size(app: &AppHandle, label: &str, width: u32, height: u32, scale: f64) {
     let (w, h) = panel_size::physical_to_logical(width, height, scale);
     let token = app.state::<State>().panel_resize_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1361,8 +1712,22 @@ static CTRL_TRIGGER: Mutex<CtrlTrigger> = Mutex::new(CtrlTrigger { since: None, 
 /// How long Ctrl has to be held before the toolbar appears.
 const CTRL_HOLD_MS: u128 = 350;
 
+/// Whether the Ctrl-hold trigger is active, as a lock-free flag.
+///
+/// This callback runs on the DLL's keyboard-dispatch thread, where blocking is forbidden — the
+/// hook's own watchdog treats a slow callback as a wedged engine. `store::load()` takes the global
+/// settings mutex and CLONES the whole `Settings` (every provider and API key) on every key press,
+/// which is both wasteful and able to block behind an in-flight save's `fsync`. The mode is
+/// therefore mirrored into an atomic whenever settings are saved.
+static CTRL_TRIGGER_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Publish the trigger mode for the keyboard callback. Called after every settings save/load path.
+fn publish_trigger_mode(s: &store::Settings) {
+    CTRL_TRIGGER_MODE.store(s.trigger_mode == "ctrlkey", Ordering::Relaxed);
+}
+
 fn on_global_key(_app: &AppHandle, v: &Value) {
-    if store::load().trigger_mode != "ctrlkey" {
+    if !CTRL_TRIGGER_MODE.load(Ordering::Relaxed) {
         return;
     }
     let key = v.get("uniKey").and_then(|k| k.as_str()).unwrap_or("");
@@ -1396,6 +1761,103 @@ fn on_global_key(_app: &AppHandle, v: &Value) {
         t.since = None;
         t.fired = false;
     }
+}
+
+/// Repaint every floating window after the desktop session resumes.
+///
+/// Locking the machine and unlocking it drops the DWM backdrop (`mica`/`acrylic`/`tabbed`) on
+/// windows that stayed open: the compositor rebuilds its composition tree and the windows come
+/// back with no backdrop at all. Because the webview painted `background: transparent`, the
+/// window then showed whatever was behind it — the dark lock screen — while the text stayed in
+/// the light theme's near-black colour. Black on black, and it persisted until something
+/// re-applied the material, which is exactly what switching a material setting does
+/// (`settings_set` -> `apply_material_all`).
+///
+/// Two things are pushed here:
+///   * the material is re-applied to every floating window;
+///   * `noMaterial` tells the page whether the backdrop really came back. If it did not, the
+///     page paints its own opaque surface so the text is readable regardless of what the
+///     compositor does.
+///
+/// The text colour is re-sent too: the system theme may have changed while the machine was
+/// locked, and the open windows would otherwise keep the colours they had before.
+/// Push an appearance payload to every window that paints one.
+///
+/// The three surfaces have to switch together. They did not: the settings window registered a
+/// `ui-theme` listener but was never sent the event, so changing 材质明暗 repainted the toolbar and
+/// every result panel while the window the user was looking at stayed on the old colours.
+fn broadcast_appearance(app: &AppHandle, appearance: &serde_json::Value) {
+    let _ = app.emit_to("toolbar", "ui-theme", appearance.clone());
+    // `settings` is a fixed label; result panels are `action-1`, `action-2`, …
+    if app.get_webview_window("settings").is_some() {
+        let _ = app.emit_to("settings", "ui-theme", appearance.clone());
+    }
+    for (label, _) in app.webview_windows() {
+        if label.starts_with("action-") {
+            let _ = app.emit_to(&label, "ui-theme", appearance.clone());
+        }
+    }
+}
+
+fn restore_appearance(app: &AppHandle) {
+    let s = store::load();
+    let material_ok = apply_material_all(app);
+    crate::dlogf!("[app] restoring appearance after session resume (material_ok={material_ok})");
+    let appearance = json!({
+        "theme": resolve_ui_theme(&s),
+        "material": s.material,
+        "glassOpacity": s.glass_opacity,
+        // The page only paints its own background when the native one is missing.
+        "noMaterial": !material_ok,
+    });
+    broadcast_appearance(app, &appearance);
+}
+
+/// Watch for the desktop session becoming available again and repaint the floating windows.
+///
+/// Polls `OpenInputDesktop` instead of listening for `WM_WTSSESSION_CHANGE`: the poll needs no
+/// hidden message window, works whether the lock came from Win+L, a screensaver or a display
+/// power-off, and the repro here ("lock, come back later") always ends with the input desktop
+/// being the regular desktop again.
+fn spawn_session_resume_watcher(app: AppHandle) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenInputDesktop(dwFlags: u32, fInherit: i32, dwDesiredAccess: u32) -> isize;
+        fn CloseDesktop(h: isize) -> i32;
+    }
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+
+    /// True when the regular interactive desktop is the one accepting input right now.
+    fn desktop_available() -> bool {
+        unsafe {
+            let h = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP);
+            if h == 0 {
+                return false;
+            }
+            CloseDesktop(h);
+            true
+        }
+    }
+
+    std::thread::spawn(move || {
+        // A transition is only believed after the state has been stable for two samples, so a
+        // momentary failure (e.g. the desktop handle being briefly unavailable while switching)
+        // cannot trigger a needless repaint storm.
+        let mut last = desktop_available();
+        loop {
+            std::thread::sleep(Duration::from_millis(1500));
+            let now = desktop_available();
+            if now && !last {
+                // Give DWM a moment to finish rebuilding the composition tree before the
+                // backdrop is re-applied; doing it immediately after unlock sometimes applied
+                // to a window that had not been re-composited yet.
+                std::thread::sleep(Duration::from_millis(600));
+                restore_appearance(&app);
+            }
+            last = now;
+        }
+    });
 }
 
 /// Watch for Ctrl being held down while a selection exists.
@@ -1466,6 +1928,13 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        // Launch at login. `--from-autostart` marks the launch so startup can stay silent
+        // instead of popping the settings window on every boot; the plugin's own entry point
+        // writes it into the Run key alongside the executable path.
+        .plugin({
+            let autostart = tauri_plugin_autostart::Builder::new().args(["--from-autostart"]);
+            autostart.build()
+        })
         .manage(State::default())
         .invoke_handler(tauri::generate_handler![
             settings_get,
@@ -1473,10 +1942,14 @@ pub fn run() {
             settings_set,
             settings_reset,
             app_info,
+            repair_hooks,
+            autostart_get,
+            autostart_set,
             debug_log,
             test_provider,
             open_settings,
             open_external,
+            open_config_folder,
             toolbar_hide,
             toolbar_get_state,
             toolbar_copy,
@@ -1510,6 +1983,7 @@ pub fn run() {
                 }
             });
             spawn_ctrl_hold_watcher();
+            spawn_session_resume_watcher(handle.clone());
 
             // Hide the toolbar on scroll and on clicks outside it. Both sides are compared in
             // the hook's physical-pixel space by asking Win32 for the window rect.
@@ -1556,6 +2030,9 @@ pub fn run() {
             }
 
             let s = store::load();
+            // Mirror the trigger mode before the engine starts: the keyboard callback may fire
+            // before any settings save does, and it must not read the store itself.
+            publish_trigger_mode(&s);
             if s.enabled {
                 match selection::start(&hook_config(&s)) {
                     Ok(_) => crate::dlogf!("[app] selection hook started"),
@@ -1570,8 +2047,16 @@ pub fn run() {
                 .providers
                 .iter()
                 .all(|p| p.api_base.trim().is_empty() || p.model.trim().is_empty());
-            crate::dlogf!("[app] setup done; providers={} no_provider={no_provider}", s.providers.len());
-            if std::env::args().any(|a| a == "--settings") || no_provider {
+            // A launch from the login entry must stay silent: the user booted the machine, not
+            // the app, so a settings window would be an unexplained dialog — and with no
+            // provider configured it would appear on every boot. Only an explicit launch
+            // (Start menu, tray, `--settings`) may open a window.
+            let from_autostart = std::env::args().any(|a| a == "--from-autostart");
+            crate::dlogf!(
+                "[app] setup done; providers={} no_provider={no_provider} autostart={from_autostart}",
+                s.providers.len()
+            );
+            if !from_autostart && (std::env::args().any(|a| a == "--settings") || no_provider) {
                 show_settings(&handle);
             }
 
@@ -1597,14 +2082,25 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     use ai::ChatMessage;
                     let mut conv = vec![ChatMessage::system("sys"), ChatMessage::user("hello")];
-                    let r1 = ai::chat_stream(&provider, &conv, "off", |_| {}, |_| {}).await;
+                    let r1 = ai::chat_stream(&provider, &conv, "off", None, |_| {}, |_| {}).await;
                     match r1 {
                         Ok(a) => {
-                            crate::dlogf!("SELFTEST turn1={:?}", a.text);
+                            crate::dlogf!(
+                                "SELFTEST turn1={:?} reasoning={:?} truncated={}",
+                                a.text,
+                                a.reasoning,
+                                a.truncated
+                            );
                             conv.push(ChatMessage::assistant(a.text));
                             conv.push(ChatMessage::user("explain"));
-                            match ai::chat_stream(&provider, &conv, "off", |_| {}, |_| {}).await {
-                                Ok(b) => crate::dlogf!("SELFTEST turn2={:?} turns={}", b.text, conv.len()),
+                            match ai::chat_stream(&provider, &conv, "off", None, |_| {}, |_| {}).await {
+                                Ok(b) => crate::dlogf!(
+                                    "SELFTEST turn2={:?} reasoning={:?} truncated={} turns={}",
+                                    b.text,
+                                    b.reasoning,
+                                    b.truncated,
+                                    conv.len()
+                                ),
                                 Err(e) => crate::dlogf!("SELFTEST turn2 FAILED: {e}"),
                             }
                         }
@@ -1679,6 +2175,7 @@ pub fn run() {
                             provider: use_provider
                                 .as_ref()
                                 .map(|p| serde_json::to_value(p).unwrap_or(json!({}))),
+                            has_provider: false,
                             model_name: use_provider.as_ref().map(|p| p.model.clone()).unwrap_or_default(),
                             thinking_level: "off".into(),
                             thinking_supported: false,
@@ -1731,6 +2228,104 @@ pub fn run() {
                 });
             }
 
+            // `--selftest-stop <baseUrl>` opens one panel, starts a turn against a slow
+            // endpoint and stops it after 1s, then logs how long the task took to notice and
+            // how much text it had received. A stop that only suppresses the result (without
+            // cancelling the read) shows up as a long delay here.
+            if let Some(i) = args.iter().position(|a| a == "--selftest-stop") {
+                let base = args.get(i + 1).cloned().unwrap_or_else(|| "http://127.0.0.1:8804/v1".into());
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+
+                    let mut provider = store::Provider {
+                        id: "stop-test".into(),
+                        name: "stop-test".into(),
+                        api_base: base,
+                        api_key: "k".into(),
+                        model: "mock-model".into(),
+                        temperature: Some(0.0),
+                        max_tokens: None,
+                        thinking: "auto".into(),
+                        thinking_level: None,
+                        headers: vec![],
+                    };
+                    provider.thinking = "off".into();
+
+                    let pending = PendingAction {
+                        action: json!({ "id": "translate", "name": "stop test", "color": "#3b6fe0" }),
+                        text: "stop test".into(),
+                        program_name: "selftest".into(),
+                        system_prompt: "reply".into(),
+                        provider: Some(serde_json::to_value(&provider).unwrap_or(json!({}))),
+                        has_provider: false,
+                        model_name: provider.model.clone(),
+                        thinking_level: "off".into(),
+                        thinking_supported: false,
+                        window_label: String::new(),
+                    };
+                    let label = match new_panel(&h, pending) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            crate::dlogf!("STOP TEST: panel failed: {e}");
+                            return;
+                        }
+                    };
+                    // Start the turn directly so we control the timing.
+                    let turn = {
+                        let st = h.state::<State>();
+                        let mut panels = st.panels.lock().unwrap();
+                        match panels.conv.begin(&label) {
+                            Some(t) => t,
+                            None => {
+                                crate::dlogf!("STOP TEST: begin refused");
+                                return;
+                            }
+                        }
+                    };
+                    let token = turn.cancel.clone();
+                    let started = std::time::Instant::now();
+                    stream_panel(&h, &label, provider, "off".into(), turn);
+
+                    // Let a few chunks arrive, then stop.
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    let text_before = {
+                        let st = h.state::<State>();
+                        let mut panels = st.panels.lock().unwrap();
+                        panels.conv.stop(&label);
+                        panels
+                            .conv
+                            .conversation(&label)
+                            .map(|c| c.iter().map(|m| m.content.len()).sum::<usize>())
+                            .unwrap_or(0)
+                    };
+                    crate::dlogf!(
+                        "STOP TEST: requested after {:?}, cancelled={}, historyChars={text_before}",
+                        started.elapsed(),
+                        token.load(Ordering::SeqCst)
+                    );
+
+                    // If the read really stops, the flag is set and no further chunks arrive.
+                    let chunks_at_stop = text_before;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let after = {
+                        let st = h.state::<State>();
+                        let panels = st.panels.lock().unwrap();
+                        panels
+                            .conv
+                            .conversation(&label)
+                            .map(|c| c.iter().map(|m| m.content.len()).sum::<usize>())
+                            .unwrap_or(0)
+                    };
+                    crate::dlogf!(
+                        "STOP TEST result: historyChars {} -> {} (must be unchanged), cancelled={}",
+                        chunks_at_stop,
+                        after,
+                        token.load(Ordering::SeqCst)
+                    );
+                });
+            }
+
             // `--selftest-theme` switches the theme through `settings_set` (the path the
             // settings window uses) and logs what each window reports back, so the
             // "background changes but text does not" regression can be caught without a
@@ -1769,6 +2364,95 @@ pub fn run() {
                     }
                 });
             }
+
+            // `--selftest-backdrop` logs whether DWM actually has a backdrop for each floating
+            // window, then keeps sampling. Run it, lock the machine, unlock it, and compare: a
+            // line switching to `backdrop=false` is the black-on-black repro, and it should be
+            // followed by a `restoring appearance after session resume` line.
+            if std::env::args().any(|a| a == "--selftest-backdrop") {
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    for i in 0..40 {
+                        let mut parts = Vec::new();
+                        for (label, w) in h.webview_windows() {
+                            if label != "toolbar" && !label.starts_with("action-") {
+                                continue;
+                            }
+                            let state = match dwm_backdrop_present(&w) {
+                                Some(true) => "backdrop=true",
+                                Some(false) => "backdrop=false",
+                                None => "backdrop=n/a",
+                            };
+                            parts.push(format!("{label}:{state}"));
+                        }
+                        if !parts.is_empty() {
+                            crate::dlogf!("BACKDROP tick {i}: {}", parts.join(" "));
+                        }
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                    }
+                });
+            }
+            // `--selftest-autostart` exercises the login-entry round trip and reports what
+            // Windows actually recorded. Verifying the registry is the only meaningful check:
+            // the plugin returns Ok for a write the OS then ignores under a policy.
+            if std::env::args().any(|a| a == "--selftest-autostart") {
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    let m = h.autolaunch();
+                    let before = m.is_enabled().unwrap_or(false);
+                    crate::dlogf!("AUTOSTART before={before}");
+                    match m.enable() {
+                        Ok(()) => crate::dlogf!("AUTOSTART enable ok"),
+                        Err(e) => crate::dlogf!("AUTOSTART enable FAILED: {e}"),
+                    }
+                    crate::dlogf!("AUTOSTART after_enable={:?}", m.is_enabled());
+                    // What Windows stored, verbatim — this is the command that will run at login.
+                    #[link(name = "advapi32")]
+                    extern "system" {
+                        fn RegGetValueW(
+                            hkey: isize,
+                            sub_key: *const u16,
+                            value: *const u16,
+                            flags: u32,
+                            ty: *mut u32,
+                            data: *mut core::ffi::c_void,
+                            size: *mut u32,
+                        ) -> i32;
+                    }
+                    let wide = |s: &str| -> Vec<u16> {
+                        s.encode_utf16().chain(std::iter::once(0)).collect()
+                    };
+                    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+                    let name = wide("Wisp");
+                    let mut buf = vec![0u16; 1024];
+                    let mut size = (buf.len() * 2) as u32;
+                    let rc = unsafe {
+                        RegGetValueW(
+                            0x8000_0001u32 as isize,
+                            key.as_ptr(),
+                            name.as_ptr(),
+                            0x0000_0002,
+                            std::ptr::null_mut(),
+                            buf.as_mut_ptr() as *mut core::ffi::c_void,
+                            &mut size,
+                        )
+                    };
+                    if rc == 0 {
+                        let n = (size as usize / 2).saturating_sub(1);
+                        crate::dlogf!("AUTOSTART registry=\"{}\"", String::from_utf16_lossy(&buf[..n]));
+                    } else {
+                        crate::dlogf!("AUTOSTART registry missing (rc={rc})");
+                    }
+                    // Leave the machine as it was found.
+                    match m.disable() {
+                        Ok(()) => crate::dlogf!("AUTOSTART disable ok"),
+                        Err(e) => crate::dlogf!("AUTOSTART disable FAILED: {e}"),
+                    }
+                    crate::dlogf!("AUTOSTART final={:?}", m.is_enabled());
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -1786,6 +2470,12 @@ pub fn run() {
                 if label.starts_with("action") {
                     if let Some(app) = window.app_handle().try_state::<State>() {
                         let mut panels = app.panels.lock().unwrap();
+                        // Closing the window is an explicit "I don't want this answer any more".
+                        // Without this the HTTP stream kept reading until the model finished (or
+                        // the read timeout fired), paying for output nobody would ever see.
+                        if let Some(flag) = panels.conv.cancel_token(&label) {
+                            flag.store(true, Ordering::SeqCst);
+                        }
                         panels.meta.remove(&label);
                         panels.conv.remove(&label);
                     }
@@ -1797,9 +2487,16 @@ pub fn run() {
                     return;
                 }
                 // A maximised window reports the screen size here; remembering that would make
-                // every later panel open full-screen. Snap layouts are skipped for the same
-                // reason — they are a window manager action, not a size the user picked.
+                // every later panel open full-screen.
                 if window.is_maximized().unwrap_or(false) {
+                    return;
+                }
+                // Snap layouts are skipped too. They are a window-manager action, not a size the
+                // user picked, and a half-screen panel (which passes every sanity bound) used to
+                // become the size every later panel opened at. `is_maximized` does not report a
+                // snap, so the geometry is inspected instead: flush against a screen edge *and*
+                // about half the screen along that axis is what Windows produces.
+                if is_snapped(window) {
                     return;
                 }
                 // `window.app_handle()` returns the handle itself; the managed state only has
@@ -1825,12 +2522,7 @@ pub fn run() {
                         "material": s.material,
                         "glassOpacity": s.glass_opacity,
                     });
-                    let _ = app.emit_to("toolbar", "ui-theme", appearance.clone());
-                    for (label, _) in app.webview_windows() {
-                        if label.starts_with("action-") {
-                            let _ = app.emit_to(&label, "ui-theme", appearance.clone());
-                        }
-                    }
+                    broadcast_appearance(&app, &appearance);
                 }
             }
             _ => {}
